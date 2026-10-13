@@ -290,5 +290,23 @@ impl OutputFile {
     }
 }
 
+/// Whether `dest_path` in `output_dir` is the file `src_path`: a write there replaces an input.
+pub fn replaces_input(output_dir: Fd, dest_path: &[u8], src_path: &[u8]) -> bool {
+    if !bun_paths::is_absolute(src_path)
+        || src_path.len() >= bun_paths::MAX_PATH_BYTES
+        || dest_path.len() >= bun_paths::MAX_PATH_BYTES
+    {
+        return false;
+    }
+    let mut buf = bun_paths::path_buffer_pool::get();
+    let Ok(dest) = bun_sys::fstatat(output_dir, resolve_path::z(dest_path, &mut buf)) else {
+        return false;
+    };
+    let Ok(src) = bun_sys::stat(resolve_path::z(src_path, &mut buf)) else {
+        return false;
+    };
+    dest.st_dev == src.st_dev && dest.st_ino == src.st_ino
+}
+
 // `to_js` / `to_blob` are extension-trait methods that
 // live in `bun_bundler_jsc`; the base type carries no jsc reference.

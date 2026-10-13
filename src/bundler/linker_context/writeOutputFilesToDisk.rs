@@ -79,6 +79,31 @@ pub(crate) fn write_output_files_to_disk(
     let bv2: &mut BundleV2 =
         unsafe { &mut *LinkerContext::bundle_v2_ptr(std::ptr::from_mut::<LinkerContext>(c)) };
 
+    // The fallback root names an entry point from its own path: `root_path` can hold that file.
+    if !bv2.transpiler.options.missing_default_root_dir.is_empty() {
+        let sources = c.parse_graph().input_files.items_source();
+        for chunk in chunks.iter() {
+            if !chunk.entry_point.is_entry_point() {
+                continue;
+            }
+            let path = &sources[chunk.entry_point.source_index() as usize].path;
+            if path.is_file()
+                && crate::output_file::replaces_input(
+                    bun_sys::Fd::from_std_dir(&root_dir),
+                    &chunk.final_rel_path,
+                    path.text,
+                )
+            {
+                c.log_disjoint().add_error_fmt(
+                    None,
+                    Loc::EMPTY,
+                    format_args!("Refusing to overwrite input file {}", quote(path.pretty)),
+                );
+                return Err(crate::Error::BuildFailed);
+            }
+        }
+    }
+
     // `code()`/`code_standalone()` take both `chunk` (an element of `chunks`)
     // and `chunks` as
     // `&Chunk` / `&[Chunk]` (read-only), so iterate by index and reborrow
