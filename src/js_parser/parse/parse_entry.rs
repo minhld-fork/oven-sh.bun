@@ -883,54 +883,63 @@ impl<'a> Parser<'a> {
             return Err(crate::Error::SyntaxError);
         }
 
-        // Detect a leading "// @bun" pragma
-        if p.options.features.dont_bundle_twice {
-            if let Some(pragma) = Self::has_bun_pragma(&source.contents, !hashbang.is_empty()) {
-                return Ok(crate::Result::AlreadyBundled(pragma));
-            }
-        }
-
-        // We must check the cache only after we've consumed the hashbang and leading // @bun pragma
-        // We don't want to ever put files with `// @bun` into this cache, as that would be wasteful.
-        #[cfg(not(target_arch = "wasm32"))]
-        if bun_core::feature_flags::RUNTIME_TRANSPILER_CACHE {
-            if let Some(cache) = p.options.features.runtime_transpiler_cache_mut() {
-                // `Path::is_node_module`/`is_jsx_file` live on the resolver
-                // `fs::Path` (not the logger stub) — their bodies are inlined here.
-                let path = &p.source.path;
-                #[cfg(windows)]
-                const NM: &[u8] = b"\\node_modules\\";
-                #[cfg(not(windows))]
-                const NM: &[u8] = b"/node_modules/";
-                let name = path.name();
-                let is_node_module = strings::last_index_of(name.dir, NM).is_some();
-                let is_jsx_file = strings::has_suffix_comptime(name.filename, b".jsx")
-                    || strings::has_suffix_comptime(name.filename, b".tsx");
-                if cache.get(
-                    p.source,
-                    core::ptr::NonNull::from(&p.options).cast::<()>(),
-                    p.options.jsx.parse && (!is_node_module || is_jsx_file),
-                ) {
-                    return Ok(crate::Result::Cached);
+        let parsed = 'parsed: {
+            // Detect a leading "// @bun" pragma
+            if p.options.features.dont_bundle_twice {
+                if let Some(pragma) = Self::has_bun_pragma(&source.contents, !hashbang.is_empty()) {
+                    return Ok(crate::Result::AlreadyBundled(pragma));
+                }
+            } else if p.lexer.token == js_lexer::T::TOpenParen {
+                if let Some(body) = Self::parse_bun_cjs_wrapper(p, !hashbang.is_empty()) {
+                    break 'parsed body;
                 }
             }
-        }
 
-        // Parse the file in the first pass, but do not bind symbols
-        let mut opts = ParseStatementOptions {
-            scope: StatementScope::Module,
-            ..Default::default()
+            // We must check the cache only after we've consumed the hashbang and leading // @bun pragma
+            // We don't want to ever put files with `// @bun` into this cache, as that would be wasteful.
+            #[cfg(not(target_arch = "wasm32"))]
+            if bun_core::feature_flags::RUNTIME_TRANSPILER_CACHE {
+                if let Some(cache) = p.options.features.runtime_transpiler_cache_mut() {
+                    // `Path::is_node_module`/`is_jsx_file` live on the resolver
+                    // `fs::Path` (not the logger stub) — their bodies are inlined here.
+                    let path = &p.source.path;
+                    #[cfg(windows)]
+                    const NM: &[u8] = b"\\node_modules\\";
+                    #[cfg(not(windows))]
+                    const NM: &[u8] = b"/node_modules/";
+                    let name = path.name();
+                    let is_node_module = strings::last_index_of(name.dir, NM).is_some();
+                    let is_jsx_file = strings::has_suffix_comptime(name.filename, b".jsx")
+                        || strings::has_suffix_comptime(name.filename, b".tsx");
+                    if cache.get(
+                        p.source,
+                        core::ptr::NonNull::from(&p.options).cast::<()>(),
+                        p.options.jsx.parse && (!is_node_module || is_jsx_file),
+                    ) {
+                        return Ok(crate::Result::Cached);
+                    }
+                }
+            }
+
+            // Parse the file in the first pass, but do not bind symbols
+            let mut opts = ParseStatementOptions {
+                scope: StatementScope::Module,
+                ..Default::default()
+            };
+            let mut parse_tracer = bun_core::perf::trace("JSParser::parse");
+
+            // Parsing seems to take around 2x as much time as visiting.
+            // Which makes sense.
+            // June 4: "Parsing took: 18028000"
+            // June 4: "Rest of this took: 8003000"
+            let parsed = p.parse_stmts_up_to(js_lexer::T::TEndOfFile, &mut opts);
+            parse_tracer.end();
+            parsed
         };
-        let mut parse_tracer = bun_core::perf::trace("JSParser::parse");
 
-        // Parsing seems to take around 2x as much time as visiting.
-        // Which makes sense.
-        // June 4: "Parsing took: 18028000"
-        // June 4: "Rest of this took: 8003000"
-        let stmts: &'a mut [Stmt] = match p.parse_stmts_up_to(js_lexer::T::TEndOfFile, &mut opts) {
+        let stmts: &'a mut [Stmt] = match parsed {
             Ok(s) => s.into_bump_slice_mut(),
             Err(e) => {
-                parse_tracer.end();
                 if e == crate::Error::StackOverflow {
                     // The lexer location won't be totally accurate, but it's kind of helpful.
                     p.log().add_error(
@@ -946,8 +955,6 @@ impl<'a> Parser<'a> {
                 return Err(e);
             }
         };
-
-        parse_tracer.end();
 
         // Halt parsing right here if there were any errors
         // This fixes various conditions that would cause crashes due to the AST being in an invalid state while visiting
@@ -2535,6 +2542,138 @@ impl<'a> Parser<'a> {
         Ok(crate::Result::Ast(ast))
     }
 
+    /// Reads a `// @bun @bun-cjs` file as the CommonJS module inside its function wrapper
+    /// (`bun_cjs_wrapper`). `None`: the file is not one, and no token was consumed.
+    #[cold]
+    #[inline(never)]
+    fn parse_bun_cjs_wrapper<const TS: bool>(
+        p: &mut P<'a, TS, false>,
+        has_hashbang: bool,
+    ) -> Option<Result<BumpVec<'a, Stmt>, Error>> {
+        // `bun repl` evaluates its input as it is written.
+        if p.options.repl_mode
+            || !matches!(
+                Self::has_bun_pragma(&p.source.contents, has_hashbang),
+                Some(crate::AlreadyBundled::BunCjs | crate::AlreadyBundled::BytecodeCjs)
+            )
+        {
+            return None;
+        }
+        Some(Self::parse_bun_cjs_wrapper_body(p))
+    }
+
+    fn parse_bun_cjs_wrapper_body<const TS: bool>(
+        p: &mut P<'a, TS, false>,
+    ) -> Result<BumpVec<'a, Stmt>, Error> {
+        use js_lexer::T;
+
+        macro_rules! expect {
+            ($is_expected:expr, $message:expr) => {
+                if !$is_expected {
+                    p.log()
+                        .add_range_error(Some(p.source), p.lexer.range(), $message);
+                    return Err(Error::SyntaxError);
+                }
+                p.lexer.next()?;
+            };
+        }
+
+        expect!(p.lexer.token == T::TOpenParen, bun_cjs_wrapper::EXPECTED);
+        expect!(p.lexer.token == T::TFunction, bun_cjs_wrapper::EXPECTED);
+        expect!(p.lexer.token == T::TOpenParen, bun_cjs_wrapper::EXPECTED);
+        for (i, name) in bun_cjs_wrapper::PARAMS.iter().enumerate() {
+            if i > 0 {
+                expect!(p.lexer.token == T::TComma, bun_cjs_wrapper::EXPECTED);
+            }
+            expect!(
+                p.lexer.is_contextual_keyword(name),
+                bun_cjs_wrapper::EXPECTED
+            );
+        }
+        // The module loader passes `import.meta` to a wrapper that has a sixth parameter.
+        let mut import_meta_param: Option<(&'a [u8], bun_ast::Loc)> = None;
+        if p.lexer.token == T::TComma {
+            p.lexer.next()?;
+            import_meta_param = Some((p.lexer.identifier, p.lexer.loc()));
+            expect!(p.lexer.token == T::TIdentifier, bun_cjs_wrapper::EXPECTED);
+        }
+        expect!(p.lexer.token == T::TCloseParen, bun_cjs_wrapper::EXPECTED);
+        expect!(p.lexer.token == T::TOpenBrace, bun_cjs_wrapper::EXPECTED);
+
+        // The file is CommonJS whatever its extension or its package.json says. Its statements
+        // are a function's (a top-level `return`, `arguments`), so they must stay in a function
+        // when the file is bundled: no `exports.name = value` is lifted into an ES module export.
+        p.options.module_type = options::ModuleType::Cjs;
+        p.commonjs_named_exports_deoptimized = true;
+        p.is_bun_cjs_wrapper_body = true;
+
+        let import_meta_param = match import_meta_param {
+            Some((name, loc)) => Some((
+                p.declare_symbol(js_ast::symbol::Kind::Hoisted, loc, name)?,
+                loc,
+            )),
+            None => None,
+        };
+
+        // The scope is still the module's, so the wrapper's five parameters are the CommonJS
+        // names that `prepare_for_visit_pass` declares there.
+        let mut parse_tracer = bun_core::perf::trace("JSParser::parse");
+        let body = p.parse_stmts_up_to(T::TCloseBrace, &mut ParseStatementOptions::default());
+        parse_tracer.end();
+        let mut stmts = body?;
+
+        // The wrapper is not an async function.
+        if p.top_level_await_keyword.len > 0 {
+            p.log().add_range_error(
+                Some(p.source),
+                p.top_level_await_keyword,
+                b"\"await\" can only be used inside an \"async\" function",
+            );
+            return Err(Error::SyntaxError);
+        }
+
+        const CODE_AFTER: &[u8] =
+            b"Unexpected code after the CommonJS wrapper of a \"// @bun @bun-cjs\" file";
+        p.lexer.next()?;
+        expect!(p.lexer.token == T::TCloseParen, CODE_AFTER);
+        if p.lexer.token == T::TSemicolon {
+            p.lexer.next()?;
+        }
+        if p.lexer.token != T::TEndOfFile {
+            p.log()
+                .add_range_error(Some(p.source), p.lexer.range(), CODE_AFTER);
+            return Err(Error::SyntaxError);
+        }
+
+        if let Some((ref_, loc)) = import_meta_param {
+            p.has_import_meta = true;
+            let decl = G::Decl {
+                binding: p.b(B::Identifier { r#ref: ref_ }, loc),
+                value: Some(p.new_expr(E::ImportMeta {}, loc)),
+            };
+            let local = p.s(
+                S::Local {
+                    kind: js_ast::LocalKind::KVar,
+                    decls: G::DeclList::init_one(decl),
+                    ..Default::default()
+                },
+                loc,
+            );
+            let after_directives = stmts
+                .iter()
+                .position(|stmt| {
+                    !matches!(
+                        stmt.data,
+                        js_ast::StmtData::SDirective(_) | js_ast::StmtData::SComment(_)
+                    )
+                })
+                .unwrap_or(stmts.len());
+            stmts.insert(after_directives, local);
+        }
+
+        Ok(stmts)
+    }
+
     // associated fn (was `&self` reading `self.lexer.source.contents`)
     // because `_parse` consumes `self` by value and destructures it before this
     // call site; the source contents are passed explicitly.
@@ -2617,6 +2756,35 @@ impl<'a> Parser<'a> {
 struct PragmaState {
     seen_cjs: bool,
     seen_bytecode: bool,
+}
+
+/// A `// @bun @bun-cjs` file is one function expression in parentheses. The bundler writes it
+/// around a chunk for `--target=bun --format=cjs`, the module loader calls it, and
+/// `Parser::parse_bun_cjs_wrapper` reads the module back out of it.
+pub mod bun_cjs_wrapper {
+    macro_rules! define {
+        ($first:literal $(, $rest:literal)*) => {
+            /// The parameters, in the order the module loader passes them.
+            pub(crate) const PARAMS: &[&[u8]] = &[$first.as_bytes() $(, $rest.as_bytes())*];
+            /// The pragma line and the start of the function.
+            pub const HEADER: &[u8] = concat!(
+                "// @bun @bun-cjs\n(function(", $first $(, ", ", $rest)*, ") {"
+            )
+            .as_bytes();
+            /// `HEADER` for a chunk that has a bytecode cache.
+            pub const HEADER_WITH_BYTECODE: &[u8] = concat!(
+                "// @bun @bytecode @bun-cjs\n(function(", $first $(, ", ", $rest)*, ") {"
+            )
+            .as_bytes();
+            pub(crate) const EXPECTED: &[u8] = concat!(
+                "\"// @bun @bun-cjs\" must be followed by the CommonJS wrapper \"(function(",
+                $first $(, ", ", $rest)*,
+                ") {...})\""
+            )
+            .as_bytes();
+        };
+    }
+    define!("exports", "require", "module", "__filename", "__dirname");
 }
 
 #[cfg(target_arch = "wasm32")]

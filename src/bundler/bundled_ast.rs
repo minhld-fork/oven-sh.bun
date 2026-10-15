@@ -303,8 +303,13 @@ impl<'arena> BundledAst<'arena> {
             nested_scope_slot_counts: ast.nested_scope_slot_counts,
 
             exports_kind: ast.exports_kind,
-            // `ParseTask::run` sets it from the resolver result, like `target`.
-            module_type: ModuleType::Unknown,
+            // `ParseTask::run` sets it from the resolver result, like `target`,
+            // unless the parser decided it.
+            module_type: if ast.is_bun_cjs_wrapper_body {
+                ModuleType::Cjs
+            } else {
+                ModuleType::Unknown
+            },
 
             import_records: ast.import_records,
 

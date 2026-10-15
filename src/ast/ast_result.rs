@@ -102,6 +102,9 @@ pub struct Ast<'a> {
     pub has_commonjs_export_names: bool,
     pub has_import_meta: bool,
     pub import_meta_ref: Ref,
+    /// The file is a `// @bun @bun-cjs` one, and these are the statements inside its function
+    /// wrapper. Such a file is CommonJS whatever its extension or its package.json says.
+    pub is_bun_cjs_wrapper_body: bool,
 }
 
 // `parts`/`symbols`/`import_records` are now `ArenaVec`s and need an allocator,
@@ -147,6 +150,7 @@ impl<'a> Ast<'a> {
             has_commonjs_export_names: false,
             has_import_meta: false,
             import_meta_ref: Ref::NONE,
+            is_bun_cjs_wrapper_body: false,
         }
     }
 }

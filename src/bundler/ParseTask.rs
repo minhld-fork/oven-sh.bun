@@ -2738,7 +2738,10 @@ pub mod parse_worker {
         };
 
         ast.target = target;
-        ast.module_type = task.module_type;
+        // A `// @bun @bun-cjs` file is CommonJS whatever the resolver found: `BundledAst::init`.
+        if ast.module_type == options::ModuleType::Unknown {
+            ast.module_type = task.module_type;
+        }
         if ast.parts.len() <= 1
             && ast.css.is_none()
             && (task.loader.is_none() || task.loader.unwrap() != Loader::Html)

@@ -219,6 +219,10 @@ pub mod Runtime {
         /// and you know the contents is already correct.
         ///
         /// This comment must never be used manually.
+        ///
+        /// When this is off, the file is parsed. A `// @bun @bun-cjs` file is
+        /// then parsed as the CommonJS module inside its function wrapper
+        /// (`Parser::parse_bun_cjs_wrapper`).
         pub dont_bundle_twice: bool,
 
         /// This is a list of packages which even when require() is used, we will
