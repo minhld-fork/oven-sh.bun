@@ -527,9 +527,10 @@ private:
                 ((AsyncSocket<SSL> *) s)->cork();
             }
 
+            const uint8_t methodId = httpRequest->getMethodId();
             /* No route and no Request can carry a method that is none of HTTP_METHOD_NAMES, so no handler runs for it
              * (RFC 9110 15.6.2). node:http's parser is strict: it answers 400 to such a method. */
-            if (!IsNodeHttp && httpRequest->getMethodId() == HTTP_METHOD_NONE) [[unlikely]] {
+            if (!IsNodeHttp && methodId == HTTP_METHOD_NONE) [[unlikely]] {
                 /* A client that sent Expect can wait for this answer before it sends the content. Connection: close
                  * tells it that no one reads that content (RFC 9110 10.1.1). */
                 const bool closeConnection = !httpRequest->getHeader("expect").empty();
@@ -537,7 +538,7 @@ private:
             } else {
                 /* Route the method and URL */
                 selectedRouter->getUserData() = {(HttpResponse<SSL> *) s, httpRequest};
-                if (!selectedRouter->route(httpRequest->getMethod(), httpRequest->getUrlForRouting())) {
+                if (!selectedRouter->route(methodId, httpRequest->getUrlForRouting())) {
                     /* We have to force close this socket as we have no handler for it.
                      * close() first sends the responses to earlier requests of this read. */
                     ((AsyncSocket<SSL> *) s)->close();
