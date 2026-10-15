@@ -1076,3 +1076,42 @@ describe.concurrent("diagnostic markup", () => {
     expect(stderr).not.toContain("\x1b[");
   });
 });
+
+// What `bun build --target=bun --format=cjs` writes: one function expression that the module loader calls.
+describe.concurrent("--no-bundle of a `// @bun @bun-cjs` file", () => {
+  const body = `exports.add = (a, b) => a + b;\nexports.version = "1.2.3";\n`;
+  const wrapper = (body: string, parameters = "exports, require, module, __filename, __dirname") =>
+    `// @bun @bun-cjs\n(function(${parameters}) {${body}})\n`;
+
+  test("prints the CommonJS module inside the wrapper", async () => {
+    using dir = tempDir("no-bundle-bun-cjs", { "lib.cjs": wrapper(body) });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", "--no-bundle", "--target=bun", "lib.cjs"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    expect(stdout).toBe(body);
+    expect(exitCode).toBe(0);
+  });
+
+  test("fails for a wrapper that is not the one the module loader calls", async () => {
+    using dir = tempDir("no-bundle-bun-cjs-refused", { "lib.cjs": wrapper("c.exports = 1;", "a, b, c") });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", "--no-bundle", "--target=bun", "lib.cjs"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toContain(
+      '"// @bun @bun-cjs" must be followed by the CommonJS wrapper "(function(exports, require, module, __filename, __dirname) {...})"',
+    );
+    expect(stdout).toBe("");
+    expect(exitCode).toBe(1);
+  });
+});

@@ -6386,3 +6386,63 @@ describe("same-target destructuring with an unstable target", () => {
     expect(exitCode).toBe(0);
   });
 });
+
+// What `bun build --target=bun --format=cjs` writes: one function expression that the module loader calls.
+describe("a `// @bun @bun-cjs` file", () => {
+  const body = `exports.add = (a, b) => a + b;\nconst os = require("node:os");\nconsole.log(typeof os.platform());\n`;
+  const wrapper = (body, parameters = "exports, require, module, __filename, __dirname") =>
+    `// @bun @bun-cjs\n(function(${parameters}) {${body}})\n`;
+
+  it("is transformed as the CommonJS module inside its wrapper", async () => {
+    const transpiler = new Bun.Transpiler({ loader: "js" });
+    expect({
+      transformSync: transpiler.transformSync(wrapper(body)),
+      transform: await transpiler.transform(wrapper(body)),
+      noDeadCodeElimination: new Bun.Transpiler({ loader: "js", deadCodeElimination: false }).transformSync(
+        wrapper(body),
+      ),
+      hashbang: transpiler.transformSync("#!/usr/bin/env bun\n" + wrapper(body)),
+    }).toEqual({
+      transformSync: body,
+      transform: body,
+      noDeadCodeElimination: body,
+      hashbang: "#!/usr/bin/env bun\n" + body,
+    });
+  });
+
+  it("is an error when the wrapper is not the one the module loader calls", async () => {
+    const transpiler = new Bun.Transpiler({ loader: "js" });
+    const expected =
+      '"// @bun @bun-cjs" must be followed by the CommonJS wrapper "(function(exports, require, module, __filename, __dirname) {...})"';
+    const after = 'Unexpected code after the CommonJS wrapper of a "// @bun @bun-cjs" file';
+    const actual = {};
+    for (const [name, code] of [
+      ["otherParameters", wrapper("c.exports = 1;", "a, b, c")],
+      ["codeAfter", wrapper("module.exports = 1;") + "console.log(1);\n"],
+    ]) {
+      for (const api of ["transformSync", "transform"]) {
+        try {
+          await transpiler[api](code);
+          actual[`${name} ${api}`] = "did not throw";
+        } catch (e) {
+          actual[`${name} ${api}`] = { name: e.name, message: e.message, line: e.position?.line };
+        }
+      }
+    }
+    expect(actual).toEqual({
+      "otherParameters transformSync": { name: "BuildMessage", message: expected, line: 2 },
+      "otherParameters transform": { name: "BuildMessage", message: expected, line: 2 },
+      "codeAfter transformSync": { name: "BuildMessage", message: after, line: 3 },
+      "codeAfter transform": { name: "BuildMessage", message: after, line: 3 },
+    });
+  });
+
+  it("scan, scanImports and replMode read the text as it is written", () => {
+    const transpiler = new Bun.Transpiler({ loader: "js" });
+    expect(transpiler.scan(wrapper(body))).toEqual({ exports: [], imports: [] });
+    expect(transpiler.scanImports(wrapper(body))).toEqual([{ kind: "require-call", path: "node:os" }]);
+    expect(new Bun.Transpiler({ loader: "js", replMode: true }).transformSync(wrapper(body))).toContain(
+      "value: function(exports, require, module, __filename, __dirname) {",
+    );
+  });
+});
