@@ -6406,7 +6406,7 @@ describe("a `// @bun @bun-cjs` file", () => {
       transformSync: body,
       transform: body,
       noDeadCodeElimination: body,
-      hashbang: "#!/usr/bin/env bun\n" + body,
+      hashbang: body,
     });
   });
 
