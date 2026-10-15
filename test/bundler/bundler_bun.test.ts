@@ -480,7 +480,11 @@ error: Hello World`,
       `// @bun @bun-cjs\n((exports, require, module, __filename, __dirname) => { module.exports = 1; })\n`,
       notABunCjsWrapper,
     ],
-    ["TopLevelAwait", bunCjsWrapper(`module.exports = await 1;`), '"await" can only be used inside an "async" function'],
+    [
+      "TopLevelAwait",
+      bunCjsWrapper(`module.exports = await 1;`),
+      '"await" can only be used inside an "async" function',
+    ],
   ] as const) {
     itBundled(`bun/BunCjsFileRefused-${name}`, {
       target: "bun",
