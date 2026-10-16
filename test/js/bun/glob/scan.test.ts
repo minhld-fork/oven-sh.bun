@@ -1583,7 +1583,7 @@ describe("a group that crosses a path separator", () => {
     expect(scan(`{${root}/one/a,rel}/*.js`, cwd, { absolute: true })).toEqual([`${root}/cwd/rel/z.js`, x]);
     expect(scan(`{${root}/one/a/x.js,rel/z.js}`, cwd)).toEqual([x, "rel/z.js"]);
     expect(scan(`{${root}/one,rel}`, cwd, { onlyFiles: false })).toEqual([`${root}/one`, "rel"]);
-    // Two alternatives that start in one directory read it once.
+    // Two alternatives that start in one directory list a path once.
     expect(scan(`{${root}/one/a/*.js,${root}/one/a/x.*}`, cwd)).toEqual([x]);
     // A group that repeats is matched below the directory of its alternative.
     const repeated = [`${root}/two/b/y/y/z2`, `${root}/two/b/y/z1`];
@@ -1733,7 +1733,15 @@ describe("a group that crosses a path separator", () => {
   test.skipIf(!isDebug)("each directory is read once", async () => {
     using dir = tree("glob-scan-group-reads", files);
     const script = `for (const pattern of JSON.parse(process.argv[1])) { console.log("PATTERN"); [...new Bun.Glob(pattern).scanSync({ cwd: process.argv[2] })]; }`;
-    const patterns = ["src/{a,b/c}/index.ts", "{packages/app/src,src}/index.ts", "**/{b/c,a}/*.ts", "{src/**,svc/**}"];
+    const root = String(dir).replaceAll("\\", "/");
+    const patterns = [
+      "src/{a,b/c}/index.ts",
+      "{packages/app/src,src}/index.ts",
+      "**/{b/c,a}/*.ts",
+      "{src/**,svc/**}",
+      // Two absolute alternatives that start in one directory.
+      `{${root}/src/a/*.ts,${root}/src/a/index.*}`,
+    ];
     await using proc = Bun.spawn({
       cmd: [bunExe(), "-e", script, JSON.stringify(patterns), String(dir)],
       env: { ...bunEnv, BUN_DEBUG_QUIET_LOGS: undefined, BUN_DEBUG_Glob: "1" },
@@ -1753,6 +1761,7 @@ describe("a group that crosses a path separator", () => {
       { count: 3, distinct: 3 },
       { count: 13, distinct: 13 },
       { count: 7, distinct: 7 },
+      { count: 1, distinct: 1 },
     ]);
     expect(exitCode).toBe(0);
   });
