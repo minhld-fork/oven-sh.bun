@@ -25,6 +25,37 @@ describe("shell sentinel character hardening", () => {
     expect(result).toBe(str + "\n");
   });
 
+  test("string matching an internal array mark round-trips through interpolation", async () => {
+    // A value with the sentinel byte is stored out-of-band, so its bytes are
+    // data also next to a real array separator.
+    const str = "a\x08sb";
+    expect(await $`echo ${str}`.text()).toBe(str + "\n");
+    expect(await $`A=${[str, "c"]}; echo "[$A]"`.text()).toBe(`[${str} c]\n`);
+  });
+
+  test("array mark bytes in a script with no interpolated array are text", async () => {
+    // The lexer reads array marks only in a template where an array wrote them.
+    const mark = "\x08s";
+    expect(await $`A=a${{ raw: mark }}echo${{ raw: mark }}INJECTED; echo "[$A]"`.text()).toBe(
+      `[a${mark}echo${mark}INJECTED]\n`,
+    );
+
+    using dir = tempDir("sentinel-array-mark", {
+      "script.sh": `A=a${mark}echo${mark}INJECTED\necho "[$A]"\n`,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "script.sh"],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    expect(stdout).toBe(`[a${mark}echo${mark}INJECTED]\n`);
+    expect(exitCode).toBe(0);
+  });
+
   test("raw sentinel injection with out-of-bounds index does not crash", async () => {
     // { raw: ... } bypasses string escaping, allowing injection of a sentinel
     // pattern with a digit suffix into the script buffer. The old

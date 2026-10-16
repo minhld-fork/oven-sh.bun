@@ -1056,6 +1056,57 @@ describe("parse shell", () => {
   });
 });
 
+describe("parse shell interpolated array", () => {
+  const text = (t: string) => ({ simple: { Text: t } });
+  const joined = (...texts: string[]) => ({
+    compound: { atoms: texts.map(t => ({ Text: t })), brace_expansion_hint: false, glob_hint: false },
+  });
+  const cmd = (script: string) => JSON.parse(script).stmts[0].exprs[0].cmd;
+
+  test("in an argument each element is one atom, the same as typed words", () => {
+    expect(parse`echo ${["a", "b"]} c`).toBe(parse`echo a b c`);
+    expect(parse`${["echo", "a", "b"]} c`).toBe(parse`echo a b c`);
+    expect(parse`echo ${[]} a ${[[], "b", []]} ${["c"]}`).toBe(parse`echo a b c`);
+  });
+
+  test("in an assignment value the elements are one atom", () => {
+    const { assigns, name_and_args } = cmd(parse`A=${["a", "b"]} B=x${["c", "d"]}y C=${[]} cmd`);
+    expect(assigns).toEqual([
+      { label: "A", value: joined("a", " ", "b") },
+      { label: "B", value: joined("x", "c", " ", "dy") },
+      { label: "C", value: text("") },
+    ]);
+    expect(name_and_args).toEqual([text("cmd")]);
+  });
+
+  test("in an export operand the elements are one atom", () => {
+    expect(cmd(parse`export A=${["a", "b"]} ${["c", "d"]}`).name_and_args).toEqual([
+      text("export"),
+      joined("A=", "a", " ", "b"),
+      text("c"),
+      text("d"),
+    ]);
+  });
+
+  test("in a [[ ]] operand the elements are one atom", () => {
+    expect(JSON.parse(parse`[[ ${["a", "b"]} == ${[]} ]]`).stmts[0].exprs[0].condexpr.args).toEqual([
+      joined("a", " ", "b"),
+      text(""),
+    ]);
+  });
+
+  test("as a redirect target, one element is the file and any other count is ambiguous", () => {
+    expect(cmd(parse`echo hi > ${["a"]}`).redirect_file).toEqual({ atom: text("a") });
+    expect(cmd(parse`echo hi > ${["a", "b"]}`).redirect_file).toEqual({ ambiguous: {} });
+    expect(cmd(parse`echo hi > x${["a", "b"]}`).redirect_file).toEqual({ ambiguous: {} });
+    expect(cmd(parse`echo hi > ${[]}`).redirect_file).toEqual({ ambiguous: {} });
+    const buf = new Uint8Array(1);
+    expect(cmd(parse`echo hi > ${[buf]}`).redirect_file).toEqual({ jsbuf: { idx: 0 } });
+    expect(cmd(parse`echo hi > ${[buf, "a"]}`).redirect_file).toEqual({ ambiguous: {} });
+    expect(cmd(parse`echo hi > ${["a", buf]}`).redirect_file).toEqual({ ambiguous: {} });
+  });
+});
+
 describe("parse shell invalid input", () => {
   test("invalid js obj", async () => {
     const file = new Uint8Array(420);

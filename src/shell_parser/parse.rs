@@ -561,6 +561,9 @@ pub mod ast {
     pub enum Redirect<'arena> {
         Atom(Atom<'arena>),
         JsBuf(JSBuf),
+        /// The target is an interpolated JS array that is not one word: it has
+        /// two or more elements, or none. The command fails when it runs.
+        Ambiguous,
     }
 
     #[derive(Clone)]
@@ -717,6 +720,26 @@ pub struct Parser<'bump> {
     pub(crate) current: u32,
     pub errors: bun_alloc::ArenaVec<'bump, ParserError<'bump>>,
     pub(crate) inside_subshell: Option<SubshellKind>,
+    /// The slot in which the last array began. It decides how every separator
+    /// of that array is read.
+    array_slot: Option<WordMode>,
+    /// A word joined two or more array elements with a space.
+    /// `parse_redirect` clears this before its word and reads it after.
+    array_joined: bool,
+    /// A word in a one-word slot was only the mark of an array with no
+    /// elements. `parse_redirect` clears and reads this like `array_joined`.
+    array_empty: bool,
+}
+
+/// How many words the slot of a word takes. It decides how the parser reads
+/// the separators of an interpolated JS array (`Token::JSArray`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WordMode {
+    /// An assignment value, an `export NAME=` operand, a `[[ ]]` operand, a
+    /// redirect target. The elements are one word, joined with a space.
+    One,
+    /// A command name or argument. Each element is a word.
+    Argv,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -756,6 +779,9 @@ impl<'bump> Parser<'bump> {
             current: 0,
             errors: bun_alloc::ArenaVec::new_in(bump),
             inside_subshell: None,
+            array_slot: None,
+            array_joined: false,
+            array_empty: false,
         })
     }
 
@@ -776,6 +802,9 @@ impl<'bump> Parser<'bump> {
             current: self.current,
             errors: core::mem::replace(&mut self.errors, bun_alloc::ArenaVec::new_in(self.alloc)),
             inside_subshell: Some(kind),
+            array_slot: self.array_slot,
+            array_joined: false,
+            array_empty: false,
         }
     }
 
@@ -790,6 +819,7 @@ impl<'bump> Parser<'bump> {
             bun_alloc::ArenaVec::new_in(self.alloc),
         );
         self.jsobjs = core::mem::take(&mut subparser.jsobjs);
+        self.array_slot = subparser.array_slot;
     }
 
     /// Main parse function
@@ -837,6 +867,7 @@ impl<'bump> Parser<'bump> {
     pub(crate) fn parse_stmt(&mut self) -> ParseResult<ast::Stmt<'bump>> {
         let mut exprs = bun_alloc::ArenaVec::new_in(self.alloc);
 
+        self.skip_array_marks();
         while if self.inside_subshell.is_none() {
             !self.match_any(&[TokenTag::Semicolon, TokenTag::Newline, TokenTag::Eof])
         } else {
@@ -891,6 +922,7 @@ impl<'bump> Parser<'bump> {
 
     fn parse_pipeline(&mut self) -> ParseResult<ast::Expr<'bump>> {
         let mut expr = self.parse_compound_cmd()?;
+        self.skip_array_marks();
 
         if self.peek().tag() == TokenTag::Pipe {
             let mut pipeline_items = bun_alloc::ArenaVec::new_in(self.alloc);
@@ -905,6 +937,7 @@ impl<'bump> Parser<'bump> {
 
             while self.r#match(TokenTag::Pipe) {
                 expr = self.parse_compound_cmd()?;
+                self.skip_array_marks();
                 let item = match expr.as_pipeline_item() {
                     Some(i) => i,
                     None => {
@@ -965,6 +998,8 @@ impl<'bump> Parser<'bump> {
     }
 
     fn parse_compound_cmd(&mut self) -> ParseResult<ast::Expr<'bump>> {
+        self.skip_array_marks();
+
         // Placeholder for when we fully support subshells
         if self.peek().tag() == TokenTag::OpenParen {
             let subshell = self.parse_subshell()?;
@@ -1049,7 +1084,7 @@ impl<'bump> Parser<'bump> {
                             return Err(ParseError::Expected.into());
                         }
 
-                        let arg = match self.parse_atom()? {
+                        let arg = match self.parse_atom(WordMode::One)? {
                             Some(a) => a,
                             None => {
                                 self.add_error(format_args!(
@@ -1087,7 +1122,7 @@ impl<'bump> Parser<'bump> {
         //     arg1 -eq arg2
         // Again the token associated with the operator (in this case `-eq`) *must* be a .Text token.
 
-        let arg1 = match self.parse_atom()? {
+        let arg1 = match self.parse_atom(WordMode::One)? {
             Some(a) => a,
             None => {
                 self.add_error(format_args!(
@@ -1128,7 +1163,7 @@ impl<'bump> Parser<'bump> {
                     return Err(ParseError::Unsupported.into());
                 }
 
-                let arg2 = match self.parse_atom()? {
+                let arg2 = match self.parse_atom(WordMode::One)? {
                     Some(a) => a,
                     None => {
                         self.add_error(format_args!(
@@ -1310,6 +1345,7 @@ impl<'bump> Parser<'bump> {
         } {
             if let Some(assign) = self.parse_assign()? {
                 assigns.push(assign);
+                self.skip_array_marks();
             } else {
                 break;
             }
@@ -1333,7 +1369,7 @@ impl<'bump> Parser<'bump> {
             return Ok(ast::CmdOrAssigns::Assigns(assigns.into_bump_slice()));
         }
 
-        let name = match self.parse_atom()? {
+        let name = match self.parse_atom(WordMode::Argv)? {
             Some(n) => n,
             None => {
                 if assigns.is_empty() {
@@ -1347,9 +1383,20 @@ impl<'bump> Parser<'bump> {
             }
         };
 
+        // `export NAME=value` takes one value, like an assignment.
+        let is_export =
+            matches!(&name, ast::Atom::Simple(ast::SimpleAtom::Text(t)) if **t == b"export"[..]);
         let mut name_and_args = bun_alloc::ArenaVec::new_in(self.alloc);
         name_and_args.push(name);
-        while let Some(arg) = self.parse_atom()? {
+        loop {
+            let mode = if is_export && self.at_assignment_word() {
+                WordMode::One
+            } else {
+                WordMode::Argv
+            };
+            let Some(arg) = self.parse_atom(mode)? else {
+                break;
+            };
             name_and_args.push(arg);
         }
         let parsed_redirect = self.parse_redirect()?;
@@ -1380,8 +1427,30 @@ impl<'bump> Parser<'bump> {
                     };
                     break 'redirect_file Some(ast::Redirect::JsBuf(ast::JSBuf::new(obj_ref)));
                 }
+                // A Buffer or Blob as the first element of an array.
+                if let (Token::JSArray(ArrayMark::Begin), Token::JSObjRef(obj_ref)) =
+                    (self.peek(), self.peek_n(1))
+                {
+                    let _ = self.advance();
+                    let _ = self.advance();
+                    self.array_slot = Some(WordMode::One);
+                    if !matches!(self.peek(), Token::JSArray(ArrayMark::Sep)) {
+                        break 'redirect_file Some(ast::Redirect::JsBuf(ast::JSBuf::new(obj_ref)));
+                    }
+                    self.skip_ambiguous_redirect_target()?;
+                    break 'redirect_file Some(ast::Redirect::Ambiguous);
+                }
 
-                let file = match self.parse_atom()? {
+                // A redirect takes one word. An array of two or more elements is not
+                // one word, and an array with no elements is no word.
+                self.array_joined = false;
+                self.array_empty = false;
+                let file = self.parse_atom(WordMode::One)?;
+                if self.array_joined || self.array_empty {
+                    self.skip_ambiguous_redirect_target()?;
+                    break 'redirect_file Some(ast::Redirect::Ambiguous);
+                }
+                let file = match file {
                     Some(f) => f,
                     None => {
                         if redirect.duplicate_out() {
@@ -1411,21 +1480,8 @@ impl<'bump> Parser<'bump> {
                 let _ = self.expect(TokenTag::Text);
                 let txt = self.text(txtrng);
                 let var_decl: Option<ast::Assign<'bump>> = 'var_decl: {
-                    if let Some(eq_idx) = has_eq_sign(txt) {
-                        // If it starts with = then it's not valid assignment (e.g. `=FOO`)
-                        if eq_idx == 0 {
-                            break 'var_decl None;
-                        }
-                        // An `=` that came from an interpolated JS value is data, not
-                        // shell syntax — it must not turn the word into an env
-                        // assignment (e.g. interpolating "LD_PRELOAD=/evil.so").
-                        if self.is_interpolated_position(txtrng.start + eq_idx) {
-                            break 'var_decl None;
-                        }
+                    if let Some(eq_idx) = self.assignment_eq_idx(txtrng) {
                         let label = &txt[..eq_idx as usize];
-                        if !is_valid_var_name(label) {
-                            break 'var_decl None;
-                        }
 
                         if eq_idx as usize == txt.len() - 1 {
                             if self.delimits(self.peek()) {
@@ -1435,7 +1491,7 @@ impl<'bump> Parser<'bump> {
                                     value: ast::Atom::Simple(ast::SimpleAtom::Text(b"")),
                                 });
                             }
-                            let atom = match self.parse_atom()? {
+                            let atom = match self.parse_atom(WordMode::One)? {
                                 Some(a) => a,
                                 None => {
                                     self.add_error(format_args!("Expected an atom"))?;
@@ -1454,7 +1510,7 @@ impl<'bump> Parser<'bump> {
                             });
                         }
 
-                        let right = match self.parse_atom()? {
+                        let right = match self.parse_atom(WordMode::One)? {
                             Some(a) => a,
                             None => {
                                 self.add_error(format_args!("Expected an atom"))?;
@@ -1483,12 +1539,15 @@ impl<'bump> Parser<'bump> {
         }
     }
 
-    fn parse_atom(&mut self) -> ParseResult<Option<ast::Atom<'bump>>> {
+    /// Parses one word. `mode` is required at every call: it says how the
+    /// separators of an interpolated JS array are read in this slot.
+    fn parse_atom(&mut self, mode: WordMode) -> ParseResult<Option<ast::Atom<'bump>>> {
         let mut atoms = bun_alloc::ArenaVec::with_capacity_in(1, self.alloc);
         let mut has_brace_open = false;
         let mut has_brace_close = false;
         let mut has_comma = false;
         let mut has_glob_syntax = false;
+        let mut has_array_marks = false;
         {
             while match self.peek() {
                 Token::Delimit => {
@@ -1515,7 +1574,7 @@ impl<'bump> Parser<'bump> {
                         let _ = self.expect(TokenTag::Asterisk);
                         atoms.push(ast::SimpleAtom::Asterisk);
                         if next_delimits {
-                            let _ = self.r#match(TokenTag::Delimit);
+                            let _ = self.match_delimit();
                             break;
                         }
                     }
@@ -1524,7 +1583,7 @@ impl<'bump> Parser<'bump> {
                         let _ = self.expect(TokenTag::DoubleAsterisk);
                         atoms.push(ast::SimpleAtom::DoubleAsterisk);
                         if next_delimits {
-                            let _ = self.r#match(TokenTag::Delimit);
+                            let _ = self.match_delimit();
                             break;
                         }
                     }
@@ -1535,7 +1594,7 @@ impl<'bump> Parser<'bump> {
                         // TODO in this case we know it can't possibly be the beginning of a brace
                         // expansion so maybe its faster to just change it to text here
                         if next_delimits {
-                            let _ = self.r#match(TokenTag::Delimit);
+                            let _ = self.match_delimit();
                             if should_break {
                                 break;
                             }
@@ -1546,7 +1605,7 @@ impl<'bump> Parser<'bump> {
                         let _ = self.expect(TokenTag::BraceEnd);
                         atoms.push(ast::SimpleAtom::BraceEnd);
                         if next_delimits {
-                            let _ = self.r#match(TokenTag::Delimit);
+                            let _ = self.match_delimit();
                             break;
                         }
                     }
@@ -1555,7 +1614,7 @@ impl<'bump> Parser<'bump> {
                         let _ = self.expect(TokenTag::Comma);
                         atoms.push(ast::SimpleAtom::Comma);
                         if next_delimits {
-                            let _ = self.r#match(TokenTag::Delimit);
+                            let _ = self.match_delimit();
                             if should_break {
                                 break;
                             }
@@ -1578,7 +1637,7 @@ impl<'bump> Parser<'bump> {
                         }));
                         self.continue_from_subparser(&mut subparser);
                         if self.delimits(self.peek()) {
-                            let _ = self.r#match(TokenTag::Delimit);
+                            let _ = self.match_delimit();
                             break;
                         }
                     }
@@ -1603,7 +1662,7 @@ impl<'bump> Parser<'bump> {
                             atoms.push(ast::SimpleAtom::Text(txt));
                         }
                         if next_delimits {
-                            let _ = self.r#match(TokenTag::Delimit);
+                            let _ = self.match_delimit();
                             if should_break {
                                 break;
                             }
@@ -1614,7 +1673,7 @@ impl<'bump> Parser<'bump> {
                         let txt = self.text(txtrng);
                         atoms.push(ast::SimpleAtom::Var(txt));
                         if next_delimits {
-                            let _ = self.r#match(TokenTag::Delimit);
+                            let _ = self.match_delimit();
                             if should_break {
                                 break;
                             }
@@ -1624,10 +1683,34 @@ impl<'bump> Parser<'bump> {
                         let _ = self.expect(TokenTag::VarArgv);
                         atoms.push(ast::SimpleAtom::VarArgv(int));
                         if next_delimits {
-                            let _ = self.r#match(TokenTag::Delimit);
+                            let _ = self.match_delimit();
                             if should_break {
                                 break;
                             }
+                        }
+                    }
+                    Token::JSArray(mark) => {
+                        has_array_marks = true;
+                        if self.is_array_word_break(peeked) {
+                            let _ = self.match_delimit();
+                            // Before the first atom, the word did not begin yet.
+                            if atoms.is_empty() {
+                                continue;
+                            }
+                            break;
+                        }
+                        let _ = self.advance();
+                        match mark {
+                            ArrayMark::Begin => self.array_slot = Some(mode),
+                            ArrayMark::Sep => {
+                                atoms.push(ast::SimpleAtom::Text(b" "));
+                                self.array_joined = true;
+                            }
+                        }
+                        // In a command name or argument, an array with no elements
+                        // is no word: the next word is this atom.
+                        if mode == WordMode::Argv && atoms.is_empty() {
+                            let _ = self.r#match(TokenTag::Delimit);
                         }
                     }
                     Token::OpenParen | Token::CloseParen => {
@@ -1660,6 +1743,12 @@ impl<'bump> Parser<'bump> {
         }
 
         Ok(match atoms.len() {
+            // In a slot that takes one word, an array with no elements is one
+            // word with no text.
+            0 if has_array_marks && mode == WordMode::One => {
+                self.array_empty = true;
+                Some(ast::Atom::Simple(ast::SimpleAtom::Text(b"")))
+            }
             0 => None,
             1 => Some(ast::Atom::new_simple(atoms.into_iter().next().unwrap())),
             _ => Some(ast::Atom::Compound(ast::CompoundAtom {
@@ -1740,10 +1829,106 @@ impl<'bump> Parser<'bump> {
                         .inside_subshell
                         .expect("infallible: checked is_some")
                         .closing_tok())
+            || self.is_array_word_break(tok)
+    }
+
+    #[inline]
+    fn is_array_word_break(&self, tok: Token) -> bool {
+        self.array_slot == Some(WordMode::Argv) && matches!(tok, Token::JSArray(ArrayMark::Sep))
+    }
+
+    /// Consumes array marks between commands: where a statement or a command
+    /// begins, and after a command. An array that begins here is in a command
+    /// name or argument. An array with no elements leaves nothing, as if the
+    /// template had no `${}` there.
+    #[inline]
+    fn skip_array_marks(&mut self) {
+        if matches!(self.peek(), Token::JSArray(_)) {
+            self.skip_array_marks_slow();
+        }
+    }
+
+    #[cold]
+    fn skip_array_marks_slow(&mut self) {
+        let mut skipped = false;
+        loop {
+            match self.peek() {
+                Token::JSArray(ArrayMark::Begin) => self.array_slot = Some(WordMode::Argv),
+                t if self.is_array_word_break(t) => {}
+                Token::Delimit if skipped => {}
+                _ => return,
+            }
+            let _ = self.advance();
+            skipped = true;
+        }
+    }
+
+    /// The next word begins with a literal `NAME=`.
+    fn at_assignment_word(&self) -> bool {
+        matches!(self.peek(), Token::Text(txtrng) if self.assignment_eq_idx(txtrng).is_some())
+    }
+
+    /// Consumes what is left of a redirect target that is an array of two or
+    /// more elements, so that no element becomes a word of the command.
+    fn skip_ambiguous_redirect_target(&mut self) -> ParseResult<()> {
+        loop {
+            match self.peek() {
+                Token::JSObjRef(_) => {
+                    let _ = self.advance();
+                }
+                Token::JSArray(ArrayMark::Sep) => {
+                    let _ = self.parse_atom(WordMode::One)?;
+                }
+                _ => return Ok(()),
+            }
+        }
+    }
+
+    /// The index of the `=` when the text begins a `NAME=` assignment word.
+    fn assignment_eq_idx(&self, txtrng: TextRange) -> Option<u32> {
+        let txt = self.text(txtrng);
+        let eq_idx = has_eq_sign(txt)?;
+        // If it starts with = then it's not valid assignment (e.g. `=FOO`)
+        if eq_idx == 0 {
+            return None;
+        }
+        // An `=` that came from an interpolated JS value is data, not shell
+        // syntax. It must not turn the word into an env assignment (e.g.
+        // interpolating "LD_PRELOAD=/evil.so").
+        if self.is_interpolated_position(txtrng.start + eq_idx) {
+            return None;
+        }
+        if !is_valid_var_name(&txt[..eq_idx as usize]) {
+            return None;
+        }
+        Some(eq_idx)
+    }
+
+    /// Consumes the end of a word: a `Delimit`, or an array separator that is
+    /// a word break.
+    #[inline(always)]
+    fn match_delimit(&mut self) -> bool {
+        self.r#match(TokenTag::Delimit) || self.match_array_word_break()
+    }
+
+    /// A blank next to the separator is the same word break.
+    #[cold]
+    fn match_array_word_break(&mut self) -> bool {
+        if !self.is_array_word_break(self.peek()) {
+            return false;
+        }
+        let _ = self.advance();
+        let _ = self.r#match(TokenTag::Delimit);
+        true
     }
 
     fn expect_delimit(&mut self) -> Token {
         debug_assert!(self.delimits(self.peek()));
+        if self.is_array_word_break(self.peek()) {
+            let tok = self.peek();
+            let _ = self.match_array_word_break();
+            return tok;
+        }
         if self.check(TokenTag::Delimit)
             || self.check(TokenTag::Semicolon)
             || self.check(TokenTag::Newline)
@@ -1982,6 +2167,7 @@ pub enum TokenTag {
     SingleQuotedText,
     DoubleQuotedText,
     JSObjRef,
+    JSArray,
     DoubleBracketOpen,
     DoubleBracketClose,
     Delimit,
@@ -2035,6 +2221,9 @@ pub enum Token {
     SingleQuotedText(TextRange),
     DoubleQuotedText(TextRange),
     JSObjRef(u32),
+    /// A mark of an interpolated JS array. It never ends a word by itself: the
+    /// parser reads a separator as a word break or as a space, by the slot.
+    JSArray(ArrayMark),
 
     DoubleBracketOpen,
     DoubleBracketClose,
@@ -2042,6 +2231,9 @@ pub enum Token {
     Delimit,
     Eof,
 }
+
+// Every script builds one `Token` for each token. A new variant must not grow it.
+const _: () = assert!(core::mem::size_of::<Token>() == 12);
 
 #[derive(Clone, Copy)]
 pub struct TextRange {
@@ -2091,6 +2283,7 @@ impl Token {
             Token::SingleQuotedText(r) => &strpool[r.start as usize..r.end as usize],
             Token::DoubleQuotedText(r) => &strpool[r.start as usize..r.end as usize],
             Token::JSObjRef(_) => b"JSObjRef",
+            Token::JSArray(_) => b"JSArray",
             Token::DoubleBracketOpen => b"[[",
             Token::DoubleBracketClose => b"]]",
             Token::Delimit => b"Delimit",
@@ -2135,6 +2328,29 @@ const MAX_SUBSHELL_DEPTH: u32 = 128;
 pub const LEX_JS_OBJREF_PREFIX: &[u8] = b"\x08__bun_";
 pub const LEX_JS_STRING_PREFIX: &[u8] = b"\x08__bunstr_";
 pub const LEX_JS_REF_TERMINATOR: u8 = SPECIAL_JS_CHAR;
+
+/// `shell_cmd_from_js` writes a mark before a top-level interpolated JS array
+/// and between two of its elements. A space between the elements would be a
+/// word break in every slot. A mark lets the slot decide: see `WordMode`.
+/// There is no mark after the array, so the text after it is lexed like any
+/// other text.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ArrayMark {
+    Begin,
+    Sep,
+}
+
+impl ArrayMark {
+    /// Two bytes: short, because an array writes one mark for each element.
+    /// No JS value can write them: a value with a `\x08` byte is stored out of
+    /// band (`\x08__bunstr_N`), and `escape_8bit` writes `\x08""`.
+    pub const fn bytes(self) -> &'static [u8] {
+        match self {
+            ArrayMark::Begin => b"\x08b",
+            ArrayMark::Sep => b"\x08s",
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, core::marker::ConstParamTy)]
 pub enum StringEncoding {
@@ -2213,6 +2429,10 @@ pub struct Lexer<'bump, const ENCODING: StringEncoding> {
 
     /// Number of JS object references expected (for bounds validation)
     pub(crate) jsobjs_len: u32,
+
+    /// Whether `shell_cmd_from_js` wrote array marks into the source. When it
+    /// wrote none, the bytes of a mark are text like any other.
+    pub(crate) array_marks: bool,
 }
 
 impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
@@ -2221,6 +2441,7 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
         src: &'bump [u8],
         strings_to_escape: &'bump [BunString],
         jsobjs_len: u32,
+        array_marks: bool,
     ) -> Self {
         Self {
             chars: ShellCharIter::<ENCODING>::init(src),
@@ -2235,6 +2456,7 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
             subshell_depth: 0,
             string_refs: strings_to_escape,
             jsobjs_len,
+            array_marks,
         }
     }
 
@@ -2280,6 +2502,7 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
             delimit_quote: false,
             string_refs: self.string_refs,
             jsobjs_len: self.jsobjs_len,
+            array_marks: self.array_marks,
         };
         sublexer.chars.state = CharState::Normal;
         sublexer
@@ -2407,6 +2630,31 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
                         }
                         self.break_word(AddDelimiter::No)?;
                         self.tokens.push(tok);
+                        continue;
+                    }
+                } else if self.array_marks {
+                    let before_mark = self.chars.prev;
+                    if let Some(mark) = self.eat_js_array_mark() {
+                        if self.chars.state == CharState::Normal {
+                            self.break_word(AddDelimiter::No)?;
+                            self.tokens.push(Token::JSArray(mark));
+                        } else if mark == ArrayMark::Sep {
+                            self.append_char_to_str_pool(u32::from(b' '))?;
+                        }
+                        // The next char sees what the source had before the marks: a
+                        // space between two elements, nothing before the array (`""`, ` #`).
+                        match mark {
+                            ArrayMark::Sep => {
+                                self.chars.current = Some(InputChar {
+                                    char: u32::from(b' '),
+                                    escaped: false,
+                                });
+                            }
+                            ArrayMark::Begin => {
+                                self.chars.current = before_mark;
+                                self.chars.prev = None;
+                            }
+                        }
                         continue;
                     }
                 }
@@ -2974,6 +3222,7 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
                 | TokenTag::Comma
                 | TokenTag::BraceEnd
                 | TokenTag::CmdSubstEnd
+                | TokenTag::JSArray
                 | TokenTag::Asterisk => true,
 
                 TokenTag::Pipe
@@ -3389,6 +3638,19 @@ impl<'bump, const ENCODING: StringEncoding> Lexer<'bump, ENCODING> {
             return false;
         }
         true
+    }
+
+    fn eat_js_array_mark(&mut self) -> Option<ArrayMark> {
+        let bytes = self.chars.src_bytes_at_cursor();
+        for mark in [ArrayMark::Sep, ArrayMark::Begin] {
+            let rest = &mark.bytes()[1..];
+            if bytes.starts_with(rest) {
+                let new_idx = self.chars.cursor_pos() + rest.len();
+                self.bump_cursor_ascii(new_idx, None, LEX_JS_REF_TERMINATOR);
+                return Some(mark);
+            }
+        }
+        None
     }
 
     fn eat_var(&mut self) -> Result<TextRange, LexerError> {

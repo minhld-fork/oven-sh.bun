@@ -395,6 +395,32 @@ await $`pwd`.cwd("/"); // /
 
 ---
 
+## Arrays
+
+Bun Shell passes each element of an array as one argument. The shell escapes each element like any other interpolated value:
+
+```js
+import { $ } from "bun";
+
+const files = ["my file.txt", "notes.txt"];
+
+await $`ls -l ${files}`; // the same as: ls -l "my file.txt" "notes.txt"
+```
+
+Three places take exactly one word: the value of an assignment, the value of an `export NAME=value` operand, and an operand of `[[ ]]`. In those places, Bun Shell joins the elements with a space into one value:
+
+```js
+import { $ } from "bun";
+
+const words = ["hello", "world"];
+
+await $`GREETING=${words} bun -e 'console.log(process.env.GREETING)'`; // hello world\n
+```
+
+A redirect takes one file. An array with one element names that file. With any other number of elements, the command fails with `ambiguous redirect`.
+
+---
+
 ## Reading output
 
 To read the output of a command as a string, use `.text()`:

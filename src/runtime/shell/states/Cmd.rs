@@ -805,7 +805,7 @@ impl Cmd {
                     )));
                 }
             }
-            ast::Redirect::Atom(_) => {
+            ast::Redirect::Atom(_) | ast::Redirect::Ambiguous => {
                 if interp.as_cmd(this).redirection_file.is_empty() {
                     let argv0 = interp
                         .as_cmd(this)

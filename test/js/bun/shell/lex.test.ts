@@ -502,6 +502,80 @@ describe("lex shell", () => {
     expect(result).toEqual(expected);
   });
 
+  describe("interpolated array", () => {
+    const begin = { JSArray: "begin" };
+    const sep = { JSArray: "sep" };
+
+    test("marks are tokens and an element boundary is not a Delimit", () => {
+      expect(JSON.parse(lex`echo pre${["a b", "c"]}post ${[]} x`)).toEqual([
+        { Text: "echo" },
+        { Delimit: {} },
+        { Text: "pre" },
+        begin,
+        { Text: "a b" },
+        sep,
+        { Text: "cpost" },
+        { Delimit: {} },
+        begin,
+        { Delimit: {} },
+        { Text: "x" },
+        { Delimit: {} },
+        { Eof: {} },
+      ]);
+    });
+
+    test("a separator is only between two elements that wrote something", () => {
+      expect(JSON.parse(lex`${[[], "a", ["b", []], { raw: "" }, ""]}`)).toEqual([
+        begin,
+        { Text: "a" },
+        sep,
+        { Text: "b" },
+        sep,
+        { DoubleQuotedText: "" },
+        { Eof: {} },
+      ]);
+    });
+
+    test("inside quotes the elements are one text with spaces", () => {
+      expect(JSON.parse(lex`"${["a", "b"]}" '${["c", "d"]}' "${[]}"`)).toEqual([
+        { DoubleQuotedText: "a b" },
+        { Delimit: {} },
+        { SingleQuotedText: "c d" },
+        { Delimit: {} },
+        { DoubleQuotedText: "" },
+        { Eof: {} },
+      ]);
+    });
+
+    test("non-ASCII source", () => {
+      expect(JSON.parse(lex`${["é", "日本"]}`)).toEqual([
+        begin,
+        { Text: "é" },
+        sep,
+        { Text: "日本" },
+        { Delimit: {} },
+        { Eof: {} },
+      ]);
+    });
+
+    test("the bytes of a mark are text when the template has no array", () => {
+      const mark = "\x08s";
+      const text = [{ Text: "a" + mark + "b" }, { Delimit: {} }, { Eof: {} }];
+      expect(JSON.parse(lex({ raw: ["a" + mark + "b"] } as any))).toEqual(text);
+      expect(JSON.parse(lex`${{ raw: "a" + mark + "b" }}`)).toEqual(text);
+      expect(JSON.parse(lex`${"a" + mark + "b"}`)).toEqual(text);
+      // As data inside an array they are still text.
+      expect(JSON.parse(lex`${["a" + mark + "b", "c"]}`)).toEqual([
+        begin,
+        { Text: "a" + mark + "b" },
+        sep,
+        { Text: "c" },
+        { Delimit: {} },
+        { Eof: {} },
+      ]);
+    });
+  });
+
   test("cmd_sub_dollar", () => {
     const expected = [
       {

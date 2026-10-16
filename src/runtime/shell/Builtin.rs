@@ -527,7 +527,7 @@ impl Builtin {
         let redirect = node.redirect;
 
         match &node.redirect_file {
-            Some(ast::Redirect::Atom(_)) => {
+            Some(ast::Redirect::Atom(_) | ast::Redirect::Ambiguous) => {
                 // ── File redirect (`> path` / `< path` / `>> path` / `&> path`).
                 if interp.as_cmd(cmd).redirection_file.is_empty() {
                     return Some(Self::cmd_write_failing_error(

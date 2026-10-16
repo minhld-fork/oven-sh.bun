@@ -222,8 +222,9 @@ fn create_parsed_shell_script_impl(
     // Uses global Vecs here to sidestep a self-referential borrow against
     // `shargs`'s arena (it later moves into `ParsedShellScript`).
     let mut jsobjs: Vec<JSValue> = Vec::new();
-    let mut script: Vec<u8> = Vec::new();
-    shell_cmd_from_js(
+    // A short command fits with no reallocation, also with the marks of an array.
+    let mut script: Vec<u8> = Vec::with_capacity(64);
+    let array_marks = shell_cmd_from_js(
         global,
         string_args,
         &mut template_args,
@@ -250,6 +251,7 @@ fn create_parsed_shell_script_impl(
             &script[..],
             &mut jsobjs[..],
             &jsstrings[..],
+            array_marks,
             &mut out_parser,
             &mut out_lex_result,
         ) {

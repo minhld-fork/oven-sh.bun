@@ -32,9 +32,9 @@ pub(crate) use super::subproc; // declared once in `shell/mod.rs`
 // (still-draft) JSC bridge below. This file keeps the JSC-coupled half
 // (ShellErr, GlobalJS/Mini, shell_cmd_from_js, ShellSrcBuilder, TestingAPIs).
 pub(crate) use bun_shell_parser::parse::{
-    IfClauseTok, LEX_JS_OBJREF_PREFIX, LEX_JS_REF_TERMINATOR, LEX_JS_STRING_PREFIX, LexerAscii,
-    LexerUnicode, ParseError, Parser, Token, ast, is_if_clause_keyword_bunstr, needs_escape_bunstr,
-    needs_escape_utf8_ascii_latin1,
+    ArrayMark, IfClauseTok, LEX_JS_OBJREF_PREFIX, LEX_JS_REF_TERMINATOR, LEX_JS_STRING_PREFIX,
+    LexerAscii, LexerUnicode, ParseError, Parser, Token, ast, is_if_clause_keyword_bunstr,
+    needs_escape_bunstr, needs_escape_utf8_ascii_latin1,
 };
 
 #[cfg(windows)]
@@ -134,6 +134,7 @@ pub(crate) mod test {
         SingleQuotedText(&'a [u8]),
         DoubleQuotedText(&'a [u8]),
         JSObjRef(u32),
+        JSArray(ArrayMark),
         DoubleBracketOpen,
         DoubleBracketClose,
         Delimit,
@@ -153,6 +154,7 @@ pub(crate) mod test {
                     TestToken::DoubleQuotedText(&buf[txt.start as usize..txt.end as usize])
                 }
                 Token::JSObjRef(val) => TestToken::JSObjRef(val),
+                Token::JSArray(mark) => TestToken::JSArray(mark),
                 Token::Pipe => TestToken::Pipe,
                 Token::DoublePipe => TestToken::DoublePipe,
                 Token::Ampersand => TestToken::Ampersand,
@@ -233,6 +235,10 @@ pub(crate) mod test {
                     w.write_char('}')
                 }
                 T::JSObjRef(n) => write!(w, "{{\"JSObjRef\":{}}}", n),
+                T::JSArray(mark) => w.write_str(match mark {
+                    ArrayMark::Begin => "{\"JSArray\":\"begin\"}",
+                    ArrayMark::Sep => "{\"JSArray\":\"sep\"}",
+                }),
                 T::DoubleBracketOpen => unit!("DoubleBracketOpen"),
                 T::DoubleBracketClose => unit!("DoubleBracketClose"),
                 T::Delimit => unit!("Delimit"),
@@ -272,9 +278,10 @@ pub(crate) fn shell_cmd_from_js(
     jsstrings: &mut Vec<BunString>,
     out_script: &mut Vec<u8>,
     marked_argument_buffer: &mut MarkedArgumentBuffer,
-) -> JsResult<()> {
+) -> JsResult<bool> {
     let mut builder = ShellSrcBuilder::init(global, out_script, jsstrings);
     let mut jsobjref_buf = [0u8; 128];
+    let mut has_array_marks = false;
 
     let mut string_iter = string_args.array_iterator(global)?;
     let mut i: u32 = 0;
@@ -292,7 +299,7 @@ pub(crate) fn shell_cmd_from_js(
             };
             // Note: builder holds &mut out_script/jsstrings; NLL releases the
             // borrow here (builder is reassigned below before next use).
-            handle_template_value(
+            has_array_marks |= handle_template_value(
                 global,
                 template_value,
                 out_jsobjs,
@@ -306,11 +313,13 @@ pub(crate) fn shell_cmd_from_js(
         }
         i += 1;
     }
-    Ok(())
+    Ok(has_array_marks)
 }
 
 const MAX_TEMPLATE_ARRAY_DEPTH: u32 = 100;
 
+/// Appends one `${}` value to the script source. Returns whether it wrote
+/// array marks, which the lexer reads only when told that the source has them.
 pub(crate) fn handle_template_value(
     global: &JSGlobalObject,
     template_value: JSValue,
@@ -322,7 +331,7 @@ pub(crate) fn handle_template_value(
     jsobjref_buf: &mut [u8],
     marked_argument_buffer: &mut MarkedArgumentBuffer,
     depth: u32,
-) -> JsResult<()> {
+) -> JsResult<bool> {
     let mut builder = ShellSrcBuilder::init(global, out_script, jsstrings);
     if !template_value.is_empty() {
         if let Some(_array_buffer) = template_value.as_array_buffer(global) {
@@ -340,7 +349,7 @@ pub(crate) fn handle_template_value(
             .map_err(|_| global.throw_out_of_memory())?;
             let n = cursor.position() as usize;
             out_script.extend_from_slice(&jsobjref_buf[..n]);
-            return Ok(());
+            return Ok(false);
         }
 
         if let Some(blob) = template_value.as_class_ref::<crate::webcore::Blob>() {
@@ -364,7 +373,7 @@ pub(crate) fn handle_template_value(
                                 "Shell script string contains invalid UTF-16"
                             )));
                         }
-                        return Ok(());
+                        return Ok(false);
                     }
                 }
             }
@@ -383,7 +392,7 @@ pub(crate) fn handle_template_value(
             .map_err(|_| global.throw_out_of_memory())?;
             let n = cursor.position() as usize;
             out_script.extend_from_slice(&jsobjref_buf[..n]);
-            return Ok(());
+            return Ok(false);
         }
 
         if let Some(_rstream) = crate::webcore::ReadableStream::from_js(template_value, global)? {
@@ -401,7 +410,7 @@ pub(crate) fn handle_template_value(
             .map_err(|_| global.throw_out_of_memory())?;
             let n = cursor.position() as usize;
             out_script.extend_from_slice(&jsobjref_buf[..n]);
-            return Ok(());
+            return Ok(false);
         }
 
         if let Some(_req) = template_value.as_::<crate::webcore::Response>() {
@@ -419,7 +428,7 @@ pub(crate) fn handle_template_value(
             .map_err(|_| global.throw_out_of_memory())?;
             let n = cursor.position() as usize;
             out_script.extend_from_slice(&jsobjref_buf[..n]);
-            return Ok(());
+            return Ok(false);
         }
 
         if template_value.is_string() {
@@ -428,7 +437,7 @@ pub(crate) fn handle_template_value(
                     global.throw(format_args!("Shell script string contains invalid UTF-16"))
                 );
             }
-            return Ok(());
+            return Ok(false);
         }
 
         if template_value.js_type().is_array() {
@@ -438,10 +447,19 @@ pub(crate) fn handle_template_value(
                     MAX_TEMPLATE_ARRAY_DEPTH
                 )));
             }
+            // The parser reads each separator as a word break or as a space, by the
+            // slot the array is in. A raw space here would be a word break in every slot.
+            if depth == 0 {
+                out_script.extend_from_slice(ArrayMark::Begin.bytes());
+            }
             let mut array = template_value.array_iterator(global)?;
-            let last = array.len.saturating_sub(1);
-            let mut i: u32 = 0;
+            let mut wrote_element = false;
             while let Some(arr) = array.next()? {
+                let before_sep = out_script.len();
+                if wrote_element {
+                    out_script.extend_from_slice(ArrayMark::Sep.bytes());
+                }
+                let before_element = out_script.len();
                 handle_template_value(
                     global,
                     arr,
@@ -452,17 +470,13 @@ pub(crate) fn handle_template_value(
                     marked_argument_buffer,
                     depth + 1,
                 )?;
-                if i < last {
-                    let str = BunString::static_(" ");
-                    let mut b = ShellSrcBuilder::init(global, out_script, jsstrings);
-                    if !b.append_bun_str::<false>(str)? {
-                        return Err(global
-                            .throw(format_args!("Shell script string contains invalid UTF-16")));
-                    }
+                if out_script.len() == before_element {
+                    out_script.truncate(before_sep);
+                } else {
+                    wrote_element = true;
                 }
-                i += 1;
             }
-            return Ok(());
+            return Ok(depth == 0);
         }
 
         if template_value.is_object() {
@@ -484,7 +498,7 @@ pub(crate) fn handle_template_value(
                         global.throw(format_args!("Shell script string contains invalid UTF-16"))
                     );
                 }
-                return Ok(());
+                return Ok(false);
             }
         }
 
@@ -495,7 +509,7 @@ pub(crate) fn handle_template_value(
                     global.throw(format_args!("Shell script string contains invalid UTF-16"))
                 );
             }
-            return Ok(());
+            return Ok(false);
         }
 
         if template_value.implements_to_string(global)? {
@@ -504,7 +518,7 @@ pub(crate) fn handle_template_value(
                     global.throw(format_args!("Shell script string contains invalid UTF-16"))
                 );
             }
-            return Ok(());
+            return Ok(false);
         }
 
         return Err(global.throw(format_args!(
@@ -513,7 +527,7 @@ pub(crate) fn handle_template_value(
         )));
     }
 
-    Ok(())
+    Ok(false)
 }
 
 // ───────────────────────────── ShellSrcBuilder ─────────────────────────────
@@ -755,7 +769,7 @@ pub(crate) mod testing_apis {
         let mut jsobjs: Vec<JSValue> = Vec::new();
 
         let mut script: Vec<u8> = Vec::new();
-        shell_cmd_from_js(
+        let array_marks = shell_cmd_from_js(
             global,
             string_args,
             &mut template_args,
@@ -768,13 +782,15 @@ pub(crate) mod testing_apis {
         let jsobjs_len: u32 = u32::try_from(jsobjs.len()).expect("int cast");
         let lex_result = 'brk: {
             if strings::is_all_ascii(&script[..]) {
-                let mut lexer = LexerAscii::new(&arena, &script[..], &jsstrings[..], jsobjs_len);
+                let mut lexer =
+                    LexerAscii::new(&arena, &script[..], &jsstrings[..], jsobjs_len, array_marks);
                 if let Err(err) = lexer.lex() {
                     return Err(global.throw_error(crate::Error::from(err), "failed to lex shell"));
                 }
                 break 'brk lexer.get_result();
             }
-            let mut lexer = LexerUnicode::new(&arena, &script[..], &jsstrings[..], jsobjs_len);
+            let mut lexer =
+                LexerUnicode::new(&arena, &script[..], &jsstrings[..], jsobjs_len, array_marks);
             if let Err(err) = lexer.lex() {
                 return Err(global.throw_error(crate::Error::from(err), "failed to lex shell"));
             }
@@ -832,7 +848,7 @@ pub(crate) mod testing_apis {
         // SAFETY: every JSValue pushed here is also rooted in marked_argument_buffer.
         let mut jsobjs: Vec<JSValue> = Vec::new();
         let mut script: Vec<u8> = Vec::new();
-        shell_cmd_from_js(
+        let array_marks = shell_cmd_from_js(
             global,
             string_args,
             &mut template_args,
@@ -850,6 +866,7 @@ pub(crate) mod testing_apis {
             &script[..],
             &mut jsobjs[..],
             &jsstrings[..],
+            array_marks,
             &mut out_parser,
             &mut out_lex_result,
         ) {

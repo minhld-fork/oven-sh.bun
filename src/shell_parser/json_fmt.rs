@@ -233,6 +233,7 @@ fn write_redirect(w: &mut impl Write, r: &Redirect<'_>) -> fmt::Result {
             w.write_str("{\"jsbuf\":")?;
             write_jsbuf(w, *j)?;
         }
+        Redirect::Ambiguous => w.write_str("{\"ambiguous\":{}")?,
     }
     w.write_char('}')
 }

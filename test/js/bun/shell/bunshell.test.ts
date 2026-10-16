@@ -3260,6 +3260,217 @@ describe("interpolated values in assignment position", () => {
     .runAsTest("interpolated equals in argument position passes through");
 });
 
+describe("interpolated arrays", () => {
+  // `basename` is a builtin. It prints each argument on its own line, so the
+  // output shows where one word ends and the next begins.
+  describe("each element is one word in a command name or argument", () => {
+    TestBuilder.command`basename ${["a b", "c", "d"]}`.stdout("a b\nc\nd\n").runAsTest("one argument per element");
+    TestBuilder.command`basename pre${["a b", "c"]}post`
+      .stdout("prea b\ncpost\n")
+      .runAsTest("text next to the array joins the first and the last element");
+    TestBuilder.command`basename ${["a", "b"]}${["c", "d"]}`.stdout("a\nbc\nd\n").runAsTest("adjacent arrays");
+    TestBuilder.command`basename ${["", "", "x"]} ${["y", ""]}`
+      .stdout("\n\nx\ny\n\n")
+      .runAsTest("an empty string element is an empty argument");
+    TestBuilder.command`basename x${[]}y ${[]} z ${[]}`.stdout("xy\nz\n").runAsTest("an empty array is no argument");
+    TestBuilder.command`basename ${["a", ["b", ["c d"]], [], "e"]}`
+      .stdout("a\nb\nc d\ne\n")
+      .runAsTest("nested arrays flatten");
+    TestBuilder.command`basename ${["a", { raw: "b c" }, { raw: "" }, "d"]}`
+      .stdout("a\nb\nc\nd\n")
+      .runAsTest("a raw element is shell source");
+    TestBuilder.command`basename ${["*", "{a,b}", "$HOME", "x=y", "a;b", "|", ">"]}`
+      .stdout("*\n{a,b}\n$HOME\nx=y\na;b\n|\n>\n")
+      .runAsTest("an element with shell syntax is one literal argument");
+    TestBuilder.command`basename *.${["txt", "zzz"]}`
+      .file("g.txt", "")
+      .stdout("g.txt\nzzz\n")
+      .runAsTest("a glob applies to the word it is in");
+    TestBuilder.command`basename {${["a", "b"]},c}`.stdout("{a\nb,c}\n").runAsTest("braces around an array");
+    TestBuilder.command`HOME=/home/user USERPROFILE=/home/user && echo ~${["/x", "~"]}`
+      .stdout("/home/user/x ~\n")
+      .runAsTest("a tilde before an array");
+    TestBuilder.command`basename "${["a b", "c"]}" '${["d", "e"]}' "${[]}" p"${["f", "g"]}"s`
+      .stdout("a b c\nd e\n\npf gs\n")
+      .runAsTest("inside quotes the elements are one word");
+    TestBuilder.command`V=val; basename $V${["a", "b"]}`.stdout("vala\nb\n").runAsTest("after a variable");
+    TestBuilder.command`echo $(basename ${["a", "b"]}) ${["c", "d"]}`
+      .stdout("a b c d\n")
+      .runAsTest("inside a command substitution");
+    TestBuilder.command`basename ${["a", "b"]} > out.txt`
+      .fileEquals("out.txt", "a\nb\n")
+      .runAsTest("before a redirect");
+    TestBuilder.command`${["echo", "hi", "there"]}`.stdout("hi there\n").runAsTest("command name and arguments");
+    TestBuilder.command`${[]}`.stdout("").runAsTest("an empty array alone is no command");
+    TestBuilder.command`${[]} A=1; ${[]} echo $A`.stdout("1\n").runAsTest("an empty array before a command");
+    TestBuilder.command`${[{ raw: "A=a" }, { raw: "B=b" }]}; echo $A $B`
+      .stdout("a b\n")
+      .runAsTest("raw assignments in a command array");
+    TestBuilder.command`${["echo", "a", { raw: "&&" }, "echo", "b"]}; ${[{ raw: "[[ -n x ]]" }]} && echo c`
+      .stdout("a\nb\nc\n")
+      .runAsTest("a raw operator and a raw compound command in an array");
+    TestBuilder.command`${["A=a", "echo", "x"]}`
+      .exitCode(1)
+      .stderr("bun: command not found: A=a\n")
+      .runAsTest("an element with an equals sign is not an assignment");
+    TestBuilder.command`if ${["true", "ignored"]}; then ${["echo", "a", "b"]}; fi`
+      .stdout("a b\n")
+      .runAsTest("inside an if clause");
+  });
+
+  describe("the elements are one value in an assignment", () => {
+    TestBuilder.command`A=${["a", "echo", "INJECTED"]} echo tail`
+      .stdout("tail\n")
+      .runAsTest("no element is run as the command");
+    TestBuilder.command`A=${["a", "b c", "d"]}; echo "[$A]"`.stdout("[a b c d]\n").runAsTest("joined with a space");
+    TestBuilder.command`A=${["a", "B=evil"]} B=ok ${BUN} -e ${"console.log(process.env.A + '|' + process.env.B)"}`
+      .stdout("a B=evil|ok\n")
+      .runAsTest("the command gets one variable");
+    TestBuilder.command`A=pre${["a", "b"]}post; echo "[$A]"`.stdout("[prea bpost]\n").runAsTest("with text around");
+    TestBuilder.command`A=${["", "x", ""]}; B=${[[], "a", ["b"]]}; echo "[$A] [$B]"`
+      .stdout("[ x ] [a b]\n")
+      .runAsTest("empty string elements and nested arrays");
+    TestBuilder.command`A=set; A=${[]}; echo "[$A]"; A=${[]} echo tail`
+      .stdout("[]\ntail\n")
+      .runAsTest("an empty array is an empty value");
+    TestBuilder.command`DEBUG=${["x", []]} echo id -u`.stdout("id -u\n").runAsTest("one element and an empty array");
+    TestBuilder.command`A=${["*", "$HOME", "a;b", "x y"]}; echo "[$A]"`
+      .stdout("[* $HOME a;b x y]\n")
+      .runAsTest("elements with shell syntax stay literal");
+    TestBuilder.command`A=${["héllo", "日本"]}; echo "[$A]"`.stdout("[héllo 日本]\n").runAsTest("non-ASCII elements");
+    TestBuilder.command`A=${["a", "echo", "INJECTED"]} | cat`.stdout("").runAsTest("in a pipeline");
+    TestBuilder.command`(A=${["a", "echo", "INJECTED"]}; echo "[$A]")`
+      .stdout("[a echo INJECTED]\n")
+      .runAsTest("in a subshell");
+    TestBuilder.command`echo $(A=${["a", "echo", "INJECTED"]}; echo "[$A]")`
+      .stdout("[a echo INJECTED]\n")
+      .runAsTest("in a command substitution");
+    TestBuilder.command`if A=${["a", "echo", "INJECTED"]}; then echo "[$A]"; fi`
+      .stdout("[a echo INJECTED]\n")
+      .runAsTest("in an if condition");
+    TestBuilder.command`true && A=${["a", "echo", "INJECTED"]} && echo "[$A]"`
+      .stdout("[a echo INJECTED]\n")
+      .runAsTest("after &&");
+
+    test("with $ as a function and with a Shell instance", async () => {
+      const arr = ["a", "echo", "INJECTED"];
+      const fromFunction = await $({ raw: ["A=", " echo tail"] } as any, arr).quiet();
+      expect(fromFunction.stdout.toString()).toBe("tail\n");
+      const shell = new $.Shell();
+      shell.nothrow();
+      const fromInstance = await shell`A=${arr} echo tail`.quiet();
+      expect(fromInstance.stdout.toString()).toBe("tail\n");
+    });
+  });
+
+  describe("the elements are one value in an export operand", () => {
+    TestBuilder.command`export FOO=${["a", "b", "c"]}; echo "[$FOO] [$b] [$c]"`
+      .stdout("[a b c] [] []\n")
+      .runAsTest("joined with a space");
+    TestBuilder.command`export FOO=${["a", "BAR=evil"]}; ${BUN} -e ${"console.log(process.env.FOO + '|' + process.env.BAR)"}`
+      .stdout("a BAR=evil|undefined\n")
+      .runAsTest("an element does not export a second variable");
+    TestBuilder.command`export A=${["1", "2"]} B=${["3", "4"]} C=${[]}; echo "[$A] [$B] [$C]"`
+      .stdout("[1 2] [3 4] []\n")
+      .runAsTest("each operand takes its own array");
+    TestBuilder.command`export ${["FOO=1", "BAR=2"]}; echo "[$FOO] [$BAR]"`
+      .stdout("[1] [2]\n")
+      .runAsTest("an array of whole operands is one operand per element");
+  });
+
+  describe("a redirect target of two or more elements is ambiguous", () => {
+    const ambiguous = "bun: ambiguous redirect: at `echo`\n";
+    TestBuilder.command`echo hi > ${["out1", "echo", "INJECTED"]}`
+      .ensureTempDir()
+      .exitCode(1)
+      .stderr(ambiguous)
+      .doesNotExist("out1")
+      .runAsTest(">");
+    TestBuilder.command`echo hi >> ${["out1", "echo", "INJECTED"]}`
+      .ensureTempDir()
+      .exitCode(1)
+      .stderr(ambiguous)
+      .doesNotExist("out1")
+      .runAsTest(">>");
+    TestBuilder.command`echo hi 2> ${["out1", "echo", "INJECTED"]}`
+      .ensureTempDir()
+      .exitCode(1)
+      .stderr(ambiguous)
+      .doesNotExist("out1")
+      .runAsTest("2>");
+    TestBuilder.command`echo hi &> ${["out1", "echo", "INJECTED"]}`
+      .ensureTempDir()
+      .exitCode(1)
+      .stderr(ambiguous)
+      .doesNotExist("out1")
+      .runAsTest("&>");
+    TestBuilder.command`basename < ${["in1", "echo", "INJECTED"]}`
+      .file("in1", "")
+      .exitCode(1)
+      .stderr("bun: ambiguous redirect: at `basename`\n")
+      .runAsTest("<");
+    TestBuilder.command`${BUN} -e ${"console.log(1)"} > ${["out1", "echo", "INJECTED"]}`
+      .ensureTempDir()
+      .exitCode(1)
+      .stderr(s => expect(s).toStartWith("bun: ambiguous redirect: at `"))
+      .doesNotExist("out1")
+      .runAsTest("for a command that is not a builtin");
+    TestBuilder.command`echo hi > pre${["a", "b"]}; echo next`
+      .ensureTempDir()
+      .stdout("next\n")
+      .stderr(ambiguous)
+      .doesNotExist("prea")
+      .runAsTest("with text before, and the next command still runs");
+    TestBuilder.command`echo hi > ${[new Uint8Array(8), "echo", "INJECTED"]}`
+      .exitCode(1)
+      .stderr(ambiguous)
+      .runAsTest("a Buffer and more elements");
+    TestBuilder.command`echo hi > ${["out1", new Uint8Array(8)]}`
+      .ensureTempDir()
+      .exitCode(1)
+      .stderr(ambiguous)
+      .doesNotExist("out1")
+      .runAsTest("an element and a Buffer");
+    TestBuilder.command`echo hi > ${[]}`.exitCode(1).stderr(ambiguous).runAsTest("an array with no elements");
+    TestBuilder.command`echo hi > ${["", "out1"]}`
+      .ensureTempDir()
+      .exitCode(1)
+      .stderr(ambiguous)
+      .doesNotExist("out1")
+      .runAsTest("an empty string element and a name");
+
+    TestBuilder.command`echo hi > ${["out1"]}; echo ho > ${["out2", []]}; echo hu > ${["ou"]}${["t3"]}`
+      .fileEquals("out1", "hi\n")
+      .fileEquals("out2", "ho\n")
+      .fileEquals("out3", "hu\n")
+      .runAsTest("one element is the target");
+    TestBuilder.command`echo hi > "${["a", "b"]}"`.fileEquals("a b", "hi\n").runAsTest("inside quotes it is one name");
+
+    test("an array that holds one Buffer is the target", async () => {
+      const buf = new Uint8Array(3);
+      const { stdout, stderr, exitCode } = await $`echo hi > ${[buf]}; echo next`.quiet();
+      expect(stderr.toString()).toBe("");
+      expect(stdout.toString()).toBe("next\n");
+      expect(Buffer.from(buf).toString()).toBe("hi\n");
+      expect(exitCode).toBe(0);
+    });
+  });
+
+  describe("the elements are one operand in [[ ]]", () => {
+    TestBuilder.command`[[ -n ${["a", "b"]} ]] && echo yes`.stdout("yes\n").runAsTest("-n");
+    TestBuilder.command`[[ ${["a", "b"]} == "a b" ]] && [[ ${["a", "b"]} != ${["a", "c"]} ]] && echo yes`
+      .stdout("yes\n")
+      .runAsTest("== and !=");
+    TestBuilder.command`[[ -f ${["f.txt", "-o", "x"]} ]] || echo no`
+      .file("f.txt", "")
+      .stdout("no\n")
+      .runAsTest("-f with the name of a file as the first element");
+    TestBuilder.command`[[ -z ${[]} ]] && echo yes; [[ -n ${[]} ]] || echo no`
+      .stdout("yes\nno\n")
+      .runAsTest("an array with no elements is an empty operand");
+  });
+});
+
 describe("interpolated values in reserved-word position", () => {
   TestBuilder.command`if true; then ${"if"} BUNISBAD; echo A; fi`
     .stdout("A\n")
