@@ -1568,9 +1568,32 @@ describe("a group that crosses a path separator", () => {
     expect(scan("src/@(a|b/c)/index.ts", String(dir), { absolute: true })).toEqual(expected);
   });
 
-  test("an alternative that starts with a separator is not an absolute path", () => {
-    using dir = tree("glob-scan-group-separator", files);
-    expect(scan("{/src/a,svc}/*.ts", String(dir))).toEqual(["svc/env.ts"]);
+  // As in a shell: `{/a,b}/x` is `/a/x` and `b/x`. The absolute one is not below the cwd, so it is a walk of its own.
+  test("an alternative that is an absolute path", () => {
+    using dir = tree("glob-scan-group-absolute", ["one/a/x.js", "two/b/y.js", "cwd/rel/z.js", "top.js"]);
+    const root = String(dir).replaceAll("\\", "/");
+    const cwd = path.join(String(dir), "cwd");
+    const [x, y] = [`${root}/one/a/x.js`, `${root}/two/b/y.js`];
+    expect(scan(`{${root}/one/a,${root}/two/b}/*.js`, cwd)).toEqual([x, y]);
+    expect(scan(`@(${root}/one/a|${root}/two/b)/*.js`, cwd)).toEqual([x, y]);
+    expect(scan(`{${root}/one,${root}/two}/**/*.js`, cwd)).toEqual([x, y]);
+    expect(scan(`{${root}/{one/a,two/b},rel}/*.js`, cwd)).toEqual([x, y, "rel/z.js"]);
+    expect(scan(`{${root}/one/a,rel}/*.js`, cwd)).toEqual([x, "rel/z.js"]);
+    expect(scan(`{${root}/one/a,rel}/*.js`, cwd, { absolute: true })).toEqual([`${root}/cwd/rel/z.js`, x]);
+    expect(scan(`{${root}/one/a/x.js,rel/z.js}`, cwd)).toEqual([x, "rel/z.js"]);
+    expect(scan(`{${root}/one,rel}`, cwd, { onlyFiles: false })).toEqual([`${root}/one`, "rel"]);
+    // Two alternatives that start in one directory read it once.
+    expect(scan(`{${root}/one/a/*.js,${root}/one/a/x.*}`, cwd)).toEqual([x]);
+  });
+
+  test("an absolute alternative whose directory is not there matches nothing", () => {
+    using dir = tree("glob-scan-group-absolute", ["two/b/y.js", "top.js"]);
+    const root = String(dir).replaceAll("\\", "/");
+    const y = `${root}/two/b/y.js`;
+    expect(scan(`{${root}/missing,${root}/top.js/x,${root}/two/b}/*.js`, String(dir))).toEqual([y]);
+    // No alternative is below the cwd, so a cwd that does not exist is not an error.
+    expect(scan(`{${root}/missing,${root}/two/b}/*.js`, path.join(String(dir), "missing"))).toEqual([y]);
+    expect(scan(`{${root}/missing/a,${root}/missing/b}/*.js`, String(dir))).toEqual([]);
   });
 
   test("a cwd that does not exist is an error", () => {
@@ -1754,10 +1777,12 @@ describe("a group that crosses a path separator", () => {
       const open = pick(["{", "{", "@(", "?("]);
       const group = open + alternatives.join(open === "{" ? "," : "|") + (open === "{" ? "}" : ")");
       const pattern = [...before, group, ...after].join("/");
-      // An empty segment is skipped, but a separator at the start makes the pattern absolute.
+      // An empty segment is skipped.
       const writtenOut = [...alternatives, ...(open === "?(" ? [""] : [])]
         .map(alternative => [...before, alternative, ...after].join("/").replace(/\/\/+/g, "/"))
-        .filter(written => written !== "" && !written.startsWith("/"));
+        .filter(written => written !== "");
+      // A separator at the start makes an alternative absolute: that is the root directory of the machine, not this tree.
+      if (writtenOut.some(written => written.startsWith("/"))) continue;
       const expected = [...new Set(writtenOut.flatMap(written => scan(written, cwd)))].sort();
       expect({ pattern, listed: scan(pattern, cwd) }).toEqual({ pattern, listed: expected });
       expect(expected.length).toBeGreaterThan(0);
