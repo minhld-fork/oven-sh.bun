@@ -3633,7 +3633,11 @@ impl<'p> ForkBuilder<'p> {
                 // In a group that is a whole segment, `.`, `..`, `**` and a plain name each get their own rules.
                 let is_whole_segment =
                     way.text.is_empty() && self.ends_segment(as_u32(end), way.chosen);
-                let splits_all = is_whole_segment || within_segment == 1;
+                // So does an alternative that starts the segment with a `.`: a component names a `.` with its first byte.
+                let names_dot = way.text.is_empty()
+                    && (alternatives.iter())
+                        .any(|(part, crosses)| !crosses && pattern[part.clone()].starts_with(b"."));
+                let splits_all = is_whole_segment || within_segment == 1 || names_dot;
                 let mut kept: Vec<u8> = Vec::new();
                 for (part, crosses) in alternatives {
                     if splits_all || crosses {

@@ -1624,6 +1624,9 @@ describe("a group that crosses a path separator", () => {
     expect(scan("{.github/workflows,src}/*", String(dir))).toEqual([".github/workflows/ci.yml", "src/index.ts"]);
     expect(scan("{.github/workflows,*}/*.{yml,json}", String(dir))).toEqual([".github/workflows/ci.yml"]);
     expect(scan("{.vscode,.github/workflows}/*", String(dir))).toEqual([".github/workflows/ci.yml", ".vscode/x.json"]);
+    // Also when text follows the group in the same path segment.
+    using glued = tree("glob-scan-group-dot", [".af", "bf", "c/af", "xf"]);
+    expect(scan("{.a,b,c/a}f", String(glued))).toEqual([".af", "bf", "c/af"]);
   });
 
   describe.skipIf(!canCreateDirSymlink)("symlinks", () => {
