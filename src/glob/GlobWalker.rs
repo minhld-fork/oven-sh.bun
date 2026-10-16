@@ -251,12 +251,8 @@ pub struct GlobWalker<A: Accessor, const SENTINEL: bool> {
     has_alternatives: bool,
     /// A `.` or `..` component can be active together with other components.
     has_dots_among_others: bool,
-    /// One for each `SyntaxHint::Tail` component. Those are the last components.
-    tails: Vec<Tail>,
-    /// The absolute alternatives of a group that starts the pattern, as in `{/a/*,b/*}`. Each is a walk from its own directory.
-    absolute_roots: Vec<AbsoluteRoot>,
-    /// False if every alternative of a group that starts the pattern is absolute. Then nothing is below the cwd.
-    has_relative_root: bool,
+    /// The tails and the absolute alternatives of the pattern, if it has some.
+    roots: Option<Box<Roots>>,
     pub matched_paths: MatchedMap,
 
     pub(crate) dot: bool,
@@ -411,8 +407,8 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
 
             if !is_absolute {
                 // Each directory that absolute alternatives start in is a walk of its own, after the one of the cwd.
-                for index in 0..self.walker.absolute_roots.len() {
-                    let root = &self.walker.absolute_roots[index];
+                let mut index = 0;
+                while let Some(root) = self.walker.absolute_roots().get(index) {
                     let mut active = self.walker.make_set();
                     for first in &root.first {
                         self.walker.activate(&mut active, *first);
@@ -421,8 +417,9 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                         WorkItem::new(root.path.clone(), active, WorkItemKind::Directory);
                     item.is_absolute_root = true;
                     self.walker.push_work_item(item, None);
+                    index += 1;
                 }
-                if !self.walker.has_relative_root {
+                if !self.walker.has_relative_root() {
                     // Nothing is below the cwd, so the cwd is not opened. `openat` starts from the root directory.
                     let root = dupe_z(self.walker.filesystem_root());
                     if let Ok(fd) = A::open(ZStr::from_slice_with_nul(&root[..]))? {
@@ -1495,6 +1492,29 @@ impl<A: Accessor> WorkItem<A> {
 /// `Directory::below_tail_len` of a directory in which the tail is not active.
 const NOT_BELOW_TAIL: u32 = u32::MAX;
 
+/// What a walk has apart from the components below the cwd. Only a pattern in which a group crosses a separator has it.
+struct Roots {
+    /// One for each `SyntaxHint::Tail` component. Those are the last components.
+    tails: Vec<Tail>,
+    /// The absolute alternatives of a group that starts the pattern, as in `{/a/*,b/*}`. Each is a walk from its own directory.
+    absolute: Vec<AbsoluteRoot>,
+    /// False if every alternative of a group that starts the pattern is absolute. Then nothing is below the cwd.
+    has_relative: bool,
+}
+
+impl Roots {
+    /// Alternatives that start in one directory are one walk of it.
+    fn add_absolute(&mut self, path: Vec<u8>, first: u32) {
+        match (self.absolute.iter_mut()).find(|root| *root.path == *path) {
+            Some(root) => root.first.push(first),
+            None => self.absolute.push(AbsoluteRoot {
+                path: path.into_boxed_slice(),
+                first: vec![first],
+            }),
+        }
+    }
+}
+
 /// Where the walks of absolute alternatives start.
 struct AbsoluteRoot {
     path: Box<[u8]>,
@@ -1660,9 +1680,7 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
             component_shapes: Vec::new(),
             has_alternatives: false,
             has_dots_among_others: false,
-            tails: Vec::new(),
-            absolute_roots: Vec::new(),
-            has_relative_root: true,
+            roots: None,
             matched_paths: MatchedMap::default(),
             path_buf: bun_paths::path_buffer_pool::get(),
             workbuf: Vec::new(),
@@ -1678,31 +1696,37 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
             &mut this.end_byte_of_basename_excluding_special_syntax,
             &mut this.basename_excluding_special_syntax_component_idx,
         )?;
+        let mut roots = Roots {
+            tails: Vec::new(),
+            absolute: Vec::new(),
+            has_relative: true,
+        };
         match forked {
             // The components that a `ForkBuilder` made have their text after the pattern.
             Some(Forked::Components(built)) => {
                 this.pattern = [&this.pattern[..], &built.text[..]]
                     .concat()
                     .into_boxed_slice();
-                this.has_relative_root = built.has_relative_root;
+                roots.has_relative = built.has_relative_root;
                 for (drive, first) in &built.absolute {
                     let (path, first) = this.absolute_root(drive, *first);
-                    this.add_absolute_root(path, first);
+                    roots.add_absolute(path, first);
                 }
             }
             Some(Forked::Tail(plan, gave_up)) => {
                 let component = this.pattern_components[this.pattern_components.len() - 1];
                 let start = component.start as usize;
                 let index = as_u32(this.pattern_components.len() - 1);
-                this.tails
+                roots
+                    .tails
                     .push(Tail::new(&plan.pattern[start..], start != 0, index));
-                this.has_relative_root = gave_up.has_relative_root;
+                roots.has_relative = gave_up.has_relative_root;
                 // An absolute alternative has a tail of its own: what is left of that alternative, below its directory.
                 for (drive, dir, rest) in &gave_up.absolute {
                     let index = as_u32(this.pattern_components.len());
                     this.pattern_components.push(component);
-                    this.tails.push(Tail::new(rest, true, index));
-                    this.absolute_roots.push(AbsoluteRoot {
+                    roots.tails.push(Tail::new(rest, true, index));
+                    roots.absolute.push(AbsoluteRoot {
                         path: [&this.root_of(drive)[..], &dir[..]]
                             .concat()
                             .into_boxed_slice(),
@@ -1729,7 +1753,10 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
             }
         }
         // The components of absolute alternatives are after the others, so a `**` can be after the `.` that follows it.
-        this.has_dots_among_others |= has_dot && !this.absolute_roots.is_empty();
+        this.has_dots_among_others |= has_dot && !roots.absolute.is_empty();
+        if !roots.tails.is_empty() || !roots.absolute.is_empty() || !roots.has_relative {
+            this.roots = Some(Box::new(roots));
+        }
 
         // copy arena after all allocations are successful
 
@@ -1758,15 +1785,14 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
         }
     }
 
-    /// Alternatives that start in one directory are one walk of it.
-    fn add_absolute_root(&mut self, path: Vec<u8>, first: u32) {
-        match (self.absolute_roots.iter_mut()).find(|root| *root.path == *path) {
-            Some(root) => root.first.push(first),
-            None => self.absolute_roots.push(AbsoluteRoot {
-                path: path.into_boxed_slice(),
-                first: vec![first],
-            }),
-        }
+    /// The directories that absolute alternatives start in.
+    fn absolute_roots(&self) -> &[AbsoluteRoot] {
+        (self.roots.as_deref()).map_or(&[], |roots| &roots.absolute)
+    }
+
+    /// Returns true if some alternative is a path below the cwd.
+    fn has_relative_root(&self) -> bool {
+        (self.roots.as_deref()).is_none_or(|roots| roots.has_relative)
     }
 
     /// The directory that `drive` and the literal components from `first` name, and the component after them.
@@ -2140,12 +2166,9 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
     /// The tail that `set` has, if it has one. Then it has no other component.
     #[inline]
     fn tail_of(&self, set: &ComponentSet) -> Option<&Tail> {
-        if self.tails.is_empty() {
-            return None;
-        }
-        let first_tail = self.pattern_components.len() - self.tails.len();
-        self.tails
-            .get(set.find_first_set()?.checked_sub(first_tail)?)
+        let tails = &self.roots.as_deref()?.tails;
+        let first_tail = self.pattern_components.len() - tails.len();
+        tails.get(set.find_first_set()?.checked_sub(first_tail)?)
     }
 
     /// `below_tail_len` says how much of `dir_path` the tail reads.
@@ -2183,7 +2206,7 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
         entry_name: &[u8],
         add: &mut bool,
     ) -> ComponentSet {
-        if !self.tails.is_empty() {
+        if self.roots.is_some() {
             return self.eval_dir_with_tail(active, dir_path, below_tail_len, entry_name, add);
         }
         self.eval_dir_components(active, entry_name, add)
@@ -2332,7 +2355,7 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
         below_tail_len: u32,
         entry_name: &[u8],
     ) -> bool {
-        if !self.tails.is_empty() {
+        if self.roots.is_some() {
             return self.eval_file_with_tail(active, dir_path, below_tail_len, entry_name);
         }
         self.eval_file_components(active, entry_name)
@@ -2392,7 +2415,7 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
 
     #[inline]
     fn eval_impl(&self, active: &ComponentSet, entry_name: &[u8]) -> bool {
-        if !self.tails.is_empty() && self.tail_of(active).is_some() {
+        if self.tail_of(active).is_some() {
             return !(self.is_ignored)(entry_name);
         }
         self.eval_impl_components(active, entry_name)
