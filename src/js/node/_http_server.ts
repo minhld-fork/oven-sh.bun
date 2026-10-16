@@ -31,6 +31,7 @@ const kServerResponseStatistics = Symbol("ServerResponseStatistics");
 
 const { isPrimary } = require("internal/cluster/isPrimary");
 const { addServerAbortSignalOption } = require("internal/net/server_abort_signal");
+const { kSocketOptionHandle } = require("internal/net/symbols");
 const {
   kInternalSocketData,
   serverSymbol,
@@ -1641,6 +1642,9 @@ function onSocketTimeoutTimerExpired(socket) {
   socket._onTimeout();
 }
 
+// On a socket of a unix listener: no keep-alive, as node's Pipe handle. A symbol, so that a Proxy of the socket reads it too.
+const kNoKeepAlive = Symbol("kNoKeepAlive");
+
 // Extends net.Socket so server connection sockets satisfy Node's class
 // contract (`req.socket instanceof net.Socket`); all I/O still goes through
 // the native NodeHTTP handle, not a net handle.
@@ -1716,6 +1720,7 @@ function getNodeHTTPServerSocket() {
       this._writableState.decodeStrings = true;
       this.server = server;
       this.#resetSupported = !encrypted && !listenerGeneration?.isUnix;
+      if (listenerGeneration?.isUnix) this[kNoKeepAlive] = true;
       this[kHandle] = handle;
       this._secureEstablished = !!handle?.secureEstablished;
       handle.onclose = this.#onClose.bind(this);
@@ -2145,8 +2150,9 @@ function getNodeHTTPServerSocket() {
       return this;
     }
 
-    setKeepAlive(_enable = false, _initialDelay = 0) {
-      return this;
+    // What net.Socket#setKeepAlive() acts on.
+    get [kSocketOptionHandle]() {
+      return this[kNoKeepAlive] ? undefined : this[kHandle];
     }
 
     setNoDelay(_noDelay = true) {
