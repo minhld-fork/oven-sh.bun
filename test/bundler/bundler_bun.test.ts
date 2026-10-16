@@ -533,6 +533,52 @@ error: Hello World`,
     expect(stdout).toBe("3 1.2.3\n");
     expect(exitCode).toBe(0);
   });
+  itBundled("bun/BunCjsFileCompileEntryPoint", {
+    backend: "cli",
+    compile: true,
+    files: {
+      "/entry.cjs": bunCjsWrapper(`console.log("Hello from", require("node:path").basename("/dist/main.cjs"));`),
+    },
+    run: { stdout: "Hello from main.cjs", stderr: "" },
+  });
+  itBundled("bun/BunCjsFileCompileImported", {
+    backend: "cli",
+    compile: true,
+    files: {
+      "/entry.ts": /* js */ `
+        import { add, version } from "./dist/lib.cjs";
+        console.log(add(1, 2), version);
+      `,
+      "/dist/lib.cjs": bunCjs.library,
+    },
+    run: { stdout: "3 1.2.3", stderr: "" },
+  });
+  describe("bun/BunCjsFile with --no-bundle", () => {
+    const body = `exports.add = (a, b) => a + b;\nexports.version = "1.2.3";\n`;
+    async function noBundle(file: string) {
+      using dir = tempDir("bun-cjs-file-no-bundle", { "lib.cjs": file });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "build", "--no-bundle", "--target=bun", "lib.cjs"],
+        env: bunEnv,
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return { stdout, stderr, exitCode };
+    }
+
+    test("prints the CommonJS module inside the wrapper", async () => {
+      expect(await noBundle(bunCjsWrapper(body))).toEqual({ stdout: body, stderr: "", exitCode: 0 });
+    });
+
+    test("fails for a wrapper that is not the one the module loader calls", async () => {
+      const { stdout, stderr, exitCode } = await noBundle(bunCjsWrapper("c.exports = 1;", "a, b, c"));
+      expect(stderr).toContain(notABunCjsWrapper);
+      expect(stdout).toBe("");
+      expect(exitCode).toBe(1);
+    });
+  });
   // Not the wrapper: the file is ordinary source, as before.
   itBundled("bun/BunPragmaIsOrdinarySource", {
     target: "bun",

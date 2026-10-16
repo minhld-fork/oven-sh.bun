@@ -22,34 +22,6 @@ describe("bundler", () => {
     },
     run: { stdout: "Hello, world!", stderr: "" },
   });
-  // What `bun build --target=bun --format=cjs` writes: one function expression that the module loader calls.
-  // The executable holds the CommonJS module inside the function.
-  itBundled("compile/BunCjsFileEntryPoint", {
-    compile: true,
-    files: {
-      "/entry.cjs":
-        "// @bun @bun-cjs\n" +
-        "(function(exports, require, module, __filename, __dirname) {" +
-        `console.log("Hello from", require("node:path").basename("/dist/main.cjs"));` +
-        "})\n",
-    },
-    run: { stdout: "Hello from main.cjs", stderr: "" },
-  });
-  itBundled("compile/BunCjsFileImported", {
-    compile: true,
-    files: {
-      "/entry.ts": /* js */ `
-        import { add, version } from "./lib.cjs";
-        console.log(add(1, 2), version);
-      `,
-      "/lib.cjs":
-        "// @bun @bun-cjs\n" +
-        "(function(exports, require, module, __filename, __dirname) {" +
-        `exports.add = (a, b) => a + b; exports.version = "1.2.3";` +
-        "})\n",
-    },
-    run: { stdout: "3 1.2.3", stderr: "" },
-  });
   // --footer/--banner are concatenated verbatim (UTF-8). Guard against the
   // standalone module graph treating those bytes as Latin-1, which would
   // print "rÃ©sumÃ©" / "ã\x81\x93ã\x82\x93..." (one Latin-1 char per UTF-8
