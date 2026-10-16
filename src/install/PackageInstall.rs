@@ -16,7 +16,8 @@ use bun_threading::{IntrusiveWorkTask, ThreadPool, WaitGroup};
 use crate::package_installer::NodeModulesFolder;
 use crate::{
     BuntagHashBuf, DependencyID, Integrity, Lockfile, Npm, PackageID, PackageManager, Resolution,
-    TruncatedPackageNameHash, bun_fs, bun_json, buntaghashbuf_make, initialize_store, resolution,
+    TruncatedPackageNameHash, bin, bun_fs, bun_json, buntaghashbuf_make, initialize_store,
+    resolution,
 };
 
 bun_output::declare_scope!(install, hidden);
@@ -48,6 +49,14 @@ pub(crate) struct PackageFiles<'a> {
 #[derive(Clone, Copy)]
 pub struct Patch {
     pub(crate) contents_hash: u64,
+}
+
+/// The bins of the package that `verify` found where the package to install goes.
+pub(crate) enum InstalledBins {
+    /// `verify` read no package.json there.
+    Unread,
+    /// What that package.json declares. `None`: there is none, or it declares no bin.
+    Read(Option<bin::OutgoingBins>),
 }
 
 #[derive(Default)]
@@ -1214,12 +1223,14 @@ impl<'a> PackageInstall<'a> {
         matches(&bun_tag_file.bytes)
     }
 
+    /// `installed_bins` is set when this reads the package.json of the package that is there.
     pub(crate) fn verify(
         &mut self,
         resolution: &Resolution,
         integrity: &Integrity,
         skips_verify: bool,
         root_node_modules_dir: &Dir,
+        installed_bins: &mut InstalledBins,
     ) -> bool {
         let verified = match resolution.tag {
             resolution::Tag::Git | resolution::Tag::Github => {
@@ -1250,7 +1261,11 @@ impl<'a> PackageInstall<'a> {
                     self.verify_directory_exists(root_node_modules_dir)
                 }
             }
-            _ => self.verify_package_json_name_and_version(root_node_modules_dir, resolution.tag),
+            _ => self.verify_package_json_name_and_version(
+                root_node_modules_dir,
+                resolution.tag,
+                installed_bins,
+            ),
         };
 
         verified
@@ -1335,14 +1350,26 @@ impl<'a> PackageInstall<'a> {
         &mut self,
         root_node_modules_dir: &Dir,
         resolution_tag: resolution::Tag,
+        installed_bins: &mut InstalledBins,
     ) -> bool {
+        *installed_bins = InstalledBins::Read(None);
         // The first attempt treats a short read as the end of the file, which saves a `read` call.
         // A few file systems return short reads earlier and truncate the JSON, so retry until EOF.
-        self.verify_installed_package_json(root_node_modules_dir, resolution_tag, false)
-            .or_else(|| {
-                self.verify_installed_package_json(root_node_modules_dir, resolution_tag, true)
-            })
-            .unwrap_or(false)
+        self.verify_installed_package_json(
+            root_node_modules_dir,
+            resolution_tag,
+            false,
+            installed_bins,
+        )
+        .or_else(|| {
+            self.verify_installed_package_json(
+                root_node_modules_dir,
+                resolution_tag,
+                true,
+                installed_bins,
+            )
+        })
+        .unwrap_or(false)
     }
 
     /// Returns `None` if the bytes that were read are not a complete JSON document.
@@ -1351,6 +1378,7 @@ impl<'a> PackageInstall<'a> {
         root_node_modules_dir: &Dir,
         resolution_tag: resolution::Tag,
         until_eof: bool,
+        installed_bins: &mut InstalledBins,
     ) -> Option<bool> {
         let mut body_pool = Npm::Registry::BodyPool::get();
         let mutable: &mut MutableString = &mut body_pool;
@@ -1390,12 +1418,27 @@ impl<'a> PackageInstall<'a> {
         if package_json_checker.parse().is_err() || package_json_checker.has_errors() {
             return None;
         }
+
+        let verified = self.name_and_version_match(&package_json_checker, resolution_tag);
+        if !verified && let Some(root) = package_json_checker.root() {
+            *installed_bins = InstalledBins::Read(self.outgoing_bins(|alias, package_dir| {
+                bin::OutgoingBins::from_json(root, alias, package_dir)
+            }));
+        }
+        Some(verified)
+    }
+
+    fn name_and_version_match(
+        &self,
+        package_json_checker: &bun_json::PackageJSONVersionChecker<'_>,
+        resolution_tag: resolution::Tag,
+    ) -> bool {
         if !package_json_checker.has_found_name {
-            return Some(false);
+            return false;
         }
         // workspaces aren't required to have a version
         if !package_json_checker.has_found_version && resolution_tag != resolution::Tag::Workspace {
-            return Some(false);
+            return false;
         }
 
         let found_version = package_json_checker.found_version();
@@ -1423,19 +1466,51 @@ impl<'a> PackageInstall<'a> {
                 }
                 // If we didn't find any of these characters, there's no point in checking the version again.
                 // it will never match.
-                return Some(false);
+                return false;
             };
 
             if found_version[offset..] != *self.package_version {
-                return Some(false);
+                return false;
             }
         }
 
         // lastly, check the name.
-        Some(
-            package_json_checker.found_name()
-                == self.package_name.slice(&self.lockfile.buffers.string_bytes),
-        )
+        package_json_checker.found_name()
+            == self.package_name.slice(&self.lockfile.buffers.string_bytes)
+    }
+
+    /// Calls `from` with the alias and the absolute path of the package at the destination.
+    fn outgoing_bins(
+        &self,
+        from: impl FnOnce(&[u8], &[u8]) -> Option<bin::OutgoingBins>,
+    ) -> Option<bin::OutgoingBins> {
+        let alias = self.destination_dir_subpath.as_bytes();
+        let mut package_dir_buf = bun_paths::path_buffer_pool::get();
+        let package_dir = path::resolve_path::join_abs_string_buf_checked::<path::platform::Auto>(
+            &self.node_modules.path,
+            package_dir_buf.as_mut_slice(),
+            &[alias],
+        )?;
+        from(alias, package_dir)
+    }
+
+    /// The bins of the package at the destination, when `verify` did not read its package.json.
+    pub(crate) fn read_outgoing_bins(
+        &self,
+        root_node_modules_dir: &Dir,
+    ) -> Option<bin::OutgoingBins> {
+        let mut spill = Vec::new();
+        let package_json_path = path::resolve_path::join_z_spill::<path::platform::Posix>(
+            &mut spill,
+            &[self.destination_dir_subpath.as_bytes(), b"package.json"],
+        );
+        let package_json = self
+            .node_modules
+            .read_small_file(root_node_modules_dir, package_json_path)
+            .ok()?;
+        self.outgoing_bins(|alias, package_dir| {
+            bin::OutgoingBins::parse(&package_json.bytes, alias, package_dir)
+        })
     }
 }
 

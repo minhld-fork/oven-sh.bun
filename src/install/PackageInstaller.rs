@@ -103,6 +103,9 @@ pub struct PackageInstaller<'a> {
     pub(crate) trees: Box<[TreeContext]>,
 
     pub(crate) seen_bin_links: StringHashMap<()>,
+
+    /// The bins of the packages that this install replaces, until `finish_install` has the new ones.
+    pub(crate) outgoing_bins: Vec<(lockfile::tree::Id, DependencyID, bin::OutgoingBins)>,
 }
 
 use bun_core::UnwrapOrOom;
@@ -1954,6 +1957,7 @@ impl<'a> PackageInstaller<'a> {
         let (inside_replaced_folder, outlived_root) =
             (tree.inside_replaced_folder, tree.outlived_root);
         let verifying = needs_verify && !self.skip_verify_installed_version_number;
+        let mut installed_bins = package_install::InstalledBins::Unread;
         let needs_install = !verifying
             || remove_patch
             || inside_replaced_folder
@@ -1962,10 +1966,27 @@ impl<'a> PackageInstaller<'a> {
                 &self.metas[package_id as usize].integrity,
                 self.manager().skips_verify(resolution.tag),
                 &self.root_node_modules_folder,
+                &mut installed_bins,
             );
         self.summary.skipped += (!needs_install) as u32;
         if !needs_install && log_level.show_progress() {
             self.node.complete_one();
+        }
+        let skip_delete = self.skip_delete && !outlived_root;
+
+        // Here and not later: the package.json of the package that is there goes with it.
+        // A folder that is replaced takes its `.bin` with it.
+        if needs_install && needs_verify && !skip_delete && !inside_replaced_folder {
+            let bins = match installed_bins {
+                package_install::InstalledBins::Read(bins) => bins,
+                package_install::InstalledBins::Unread => {
+                    installer.read_outgoing_bins(&self.root_node_modules_folder)
+                }
+            };
+            if let Some(bins) = bins {
+                self.outgoing_bins
+                    .push((self.current_tree_id, dependency_id, bins));
+            }
         }
 
         // `install_from_link` re-points one symlink; everything else replaces the folder.
@@ -2155,7 +2176,6 @@ impl<'a> PackageInstaller<'a> {
                 }
             };
             let destination_dir = Dir::borrow(&destination_fd);
-            let skip_delete = self.skip_delete && !outlived_root;
 
             let install_result: package_install::InstallResult = match resolution.tag {
                 resolution::Tag::Symlink | resolution::Tag::Workspace => {
@@ -2382,6 +2402,16 @@ impl<'a> PackageInstaller<'a> {
         }
     }
 
+    /// The bins of the package that this package of the current tree replaced, if it had any.
+    fn take_outgoing_bins(&mut self, dependency_id: DependencyID) -> Option<bin::OutgoingBins> {
+        let tree_id = self.current_tree_id;
+        let index = self
+            .outgoing_bins
+            .iter()
+            .position(|(tree, dependency, _)| *tree == tree_id && *dependency == dependency_id)?;
+        Some(self.outgoing_bins.swap_remove(index).2)
+    }
+
     /// What follows the files of a package in the current tree.
     fn finish_install(
         &mut self,
@@ -2422,6 +2452,21 @@ impl<'a> PackageInstaller<'a> {
                         .binaries
                         .add(dependency_id)
                         .unwrap_or_oom();
+                }
+
+                if let Some(outgoing_bins) = self.take_outgoing_bins(dependency_id) {
+                    let manager = self.manager();
+                    // As `link_tree_bins` links them.
+                    let global =
+                        self.current_tree_id == 0 && manager.links_bins_globally(package_id, true);
+                    outgoing_bins.unlink_dropped(
+                        &self.bins[package_id as usize],
+                        string_buf!(),
+                        self.lockfile().buffers.extern_strings.as_slice(),
+                        alias.slice(string_buf!()),
+                        self.node_modules.path.as_slice(),
+                        global.then_some(manager.options.bin_path.as_bytes()),
+                    );
                 }
 
                 let is_trusted_through_update_request =

@@ -418,6 +418,69 @@ impl Bin {
         }
     }
 
+    /// Calls `each` with the name of every link that `Linker::link` makes for this bin of the
+    /// package installed as `alias`. The files of a `directories.bin` folder are listed from
+    /// `package_dir`, which is absolute. `false`: that folder is there and cannot be listed.
+    fn for_each_name(
+        &self,
+        alias: &[u8],
+        package_dir: &[u8],
+        string_buf: &[u8],
+        extern_strings: &[ExternalString],
+        each: &mut dyn FnMut(&[u8]),
+    ) -> bool {
+        let mut each_linked = |name: &[u8], target: &[u8]| {
+            if !name.is_empty() && !target.is_empty() && !bin_target_escapes_package_dir(target) {
+                each(name);
+            }
+        };
+        match self.tag {
+            Tag::None => {}
+            Tag::File => each_linked(
+                Dependency::unscoped_package_name(alias),
+                self.file().slice(string_buf),
+            ),
+            Tag::NamedFile => {
+                let [name, target] = self.named_file();
+                each_linked(
+                    normalized_bin_name(name.slice(string_buf)),
+                    target.slice(string_buf),
+                );
+            }
+            Tag::Map => {
+                for entry in self.map().get(extern_strings).chunks_exact(2) {
+                    each_linked(
+                        normalized_bin_name(entry[0].slice(string_buf)),
+                        entry[1].slice(string_buf),
+                    );
+                }
+            }
+            Tag::Dir => {
+                let target = self.dir().slice(string_buf);
+                if target.is_empty() || bin_target_escapes_package_dir(target) {
+                    return true;
+                }
+                let mut dir_buf = path::path_buffer_pool::get();
+                let Some(abs_dir) =
+                    join_z_checked::<PlatformAuto>(package_dir, dir_buf.as_mut_slice(), &[target])
+                else {
+                    return false;
+                };
+                let dir = match sys::open_dir_absolute(abs_dir.as_bytes()) {
+                    Ok(dir) => sys::Dir::from_fd(dir),
+                    Err(err) => return err.get_errno() == sys::Errno::ENOENT,
+                };
+                let mut iter = sys::iterate_dir(dir.fd());
+                while let Some(entry) = iter.next().unwrap_or(None) {
+                    if matches!(entry.kind, sys::EntryKind::SymLink | sys::EntryKind::File) {
+                        each(entry.name.slice_u8());
+                    }
+                }
+            }
+        }
+        true
+    }
+
     // ── Tag-checked union accessors ────────────────────────────────────────
     // `Value` is a `Copy` POD union (largest member `ExternalStringList` is two
     // `u32`s); reading the wrong variant is well-defined garbage.
@@ -882,11 +945,12 @@ impl<'a> Linker<'a> {
         })
     }
 
-    /// The global bin dir also holds what is not bun's: only a link into `global_owner` goes.
-    fn unlink_bin_or_shim(abs_dest: &ZStr, global_owner: Option<&[u8]>) {
+    /// A bin dir also holds what another package or the user put there: only a link into
+    /// `owner` goes.
+    fn unlink_bin_or_shim(abs_dest: &ZStr, owner: Option<&[u8]>) {
         #[cfg(not(windows))]
         {
-            if let Some(owner) = global_owner {
+            if let Some(owner) = owner {
                 let mut link_buf = path::path_buffer_pool::get();
                 match sys::readlink(abs_dest, link_buf.as_mut_slice()) {
                     Ok(len) if Self::link_leads_into(abs_dest, &link_buf[..len], owner) => {}
@@ -898,30 +962,85 @@ impl<'a> Linker<'a> {
 
         #[cfg(windows)]
         {
-            let mut dest_buf = bun_paths::w_path_buffer_pool::get();
-            let abs_dest_w = strings::convert_utf8_to_utf16_in_buffer(
-                dest_buf.as_mut_slice(),
-                abs_dest.as_bytes(),
-            );
-            let abs_dest_w_len = abs_dest_w.len();
-            let bunx_suffix = w!(".bunx\x00");
-            dest_buf[abs_dest_w_len..abs_dest_w_len + bunx_suffix.len()]
-                .copy_from_slice(bunx_suffix);
-            // SAFETY: dest_buf[abs_dest_w_len + ".bunx".len()] == 0 written above
-            let abs_bunx_file =
-                bun_core::WStr::from_buf(&dest_buf[..], abs_dest_w_len + b".bunx".len());
-            let had_bunx_file = sys::unlink_w(abs_bunx_file).is_ok();
-            // An `.exe` without its `.bunx` is a program, `bun.exe` for one.
-            if global_owner.is_some() && !had_bunx_file {
+            if owner.is_some_and(|owner| !Self::shim_leads_into(abs_dest, owner)) {
                 return;
             }
-            let exe_suffix = w!(".exe\x00");
-            dest_buf[abs_dest_w_len..abs_dest_w_len + exe_suffix.len()].copy_from_slice(exe_suffix);
-            // SAFETY: dest_buf[abs_dest_w_len + ".exe".len()] == 0 written above
-            let abs_exe_file =
-                bun_core::WStr::from_buf(&dest_buf[..], abs_dest_w_len + b".exe".len());
-            let _ = sys::unlink_w(abs_exe_file);
+            Self::unlink_shim(abs_dest, false);
         }
+    }
+
+    /// `keep_program`: an `.exe` without its `.bunx` is a program, `bun.exe` for one.
+    #[cfg(windows)]
+    fn unlink_shim(abs_dest: &ZStr, keep_program: bool) {
+        let mut dest_buf = bun_paths::w_path_buffer_pool::get();
+        let abs_dest_w =
+            strings::convert_utf8_to_utf16_in_buffer(dest_buf.as_mut_slice(), abs_dest.as_bytes());
+        let abs_dest_w_len = abs_dest_w.len();
+        let bunx_suffix = w!(".bunx\x00");
+        dest_buf[abs_dest_w_len..abs_dest_w_len + bunx_suffix.len()].copy_from_slice(bunx_suffix);
+        // SAFETY: dest_buf[abs_dest_w_len + ".bunx".len()] == 0 written above
+        let abs_bunx_file =
+            bun_core::WStr::from_buf(&dest_buf[..], abs_dest_w_len + b".bunx".len());
+        if keep_program && !sys::exists_os_path(abs_bunx_file, false) {
+            return;
+        }
+        // The `.exe` first: one that is running cannot go, and it is no shim without its `.bunx`.
+        let exe_suffix = w!(".exe\x00");
+        dest_buf[abs_dest_w_len..abs_dest_w_len + exe_suffix.len()].copy_from_slice(exe_suffix);
+        // SAFETY: dest_buf[abs_dest_w_len + ".exe".len()] == 0 written above
+        let abs_exe_file = bun_core::WStr::from_buf(&dest_buf[..], abs_dest_w_len + b".exe".len());
+        if sys::unlink_w(abs_exe_file).is_err_and(|err| err.get_errno() != sys::Errno::ENOENT) {
+            return;
+        }
+        dest_buf[abs_dest_w_len..abs_dest_w_len + bunx_suffix.len()].copy_from_slice(bunx_suffix);
+        // SAFETY: dest_buf[abs_dest_w_len + ".bunx".len()] == 0 written above
+        let abs_bunx_file =
+            bun_core::WStr::from_buf(&dest_buf[..], abs_dest_w_len + b".bunx".len());
+        let _ = sys::unlink_w(abs_bunx_file);
+    }
+
+    /// The target of the shim whose `.bunx` is at `bunx_path` in `dir`: the start of that file,
+    /// UTF-16 up to a `"`. `create_windows_shim` writes it relative to the parent of the bin
+    /// dir, or absolute.
+    #[cfg(windows)]
+    pub(crate) fn shim_target(dir: Fd, bunx_path: &[u8]) -> Option<Vec<u8>> {
+        let shim = sys::File::read_from(dir, bunx_path).ok()?;
+        let target_len = shim.chunks_exact(2).position(|unit| unit == [b'"', 0])?;
+        Some(strings::to_utf8_alloc_from_le_bytes(
+            &shim[..target_len * 2],
+        ))
+    }
+
+    /// Whether the shim at `abs_dest` leads into `abs_dir`. Lexical, as `link_leads_into`.
+    #[cfg(windows)]
+    fn shim_leads_into(abs_dest: &ZStr, abs_dir: &[u8]) -> bool {
+        let dest = abs_dest.as_bytes();
+        let mut bunx_buf = path::path_buffer_pool::get();
+        let bunx_len = dest.len() + b".bunx".len();
+        if bunx_len > bunx_buf.len() {
+            return false;
+        }
+        bunx_buf[..dest.len()].copy_from_slice(dest);
+        bunx_buf[dest.len()..bunx_len].copy_from_slice(b".bunx");
+        let Some(target) = Self::shim_target(Fd::cwd(), &bunx_buf[..bunx_len]) else {
+            return false;
+        };
+        let bin_dir = resolve_path::dirname::<PlatformAuto>(dest);
+        let mut resolved_buf = path::path_buffer_pool::get();
+        let Some(resolved) = resolve_path::join_abs_string_buf_checked::<PlatformAuto>(
+            resolve_path::dirname::<PlatformAuto>(bin_dir),
+            resolved_buf.as_mut_slice(),
+            &[&target],
+        ) else {
+            return false;
+        };
+        // By component: `abs_dir` can end in a scoped name, which has a `/`.
+        let mut parts = strings::tokenize_any(resolved, b"/\\");
+        strings::tokenize_any(abs_dir, b"/\\").all(|dir_part| {
+            parts
+                .next()
+                .is_some_and(|part| strings::eql_case_insensitive_ascii(part, dir_part, true))
+        }) && parts.next().is_some()
     }
 
     /// Whether the symlink at `abs_dest` with the text `link` leads into `abs_dir`. Lexical.
@@ -1004,10 +1123,9 @@ impl<'a> Linker<'a> {
         if let Err(err) = result {
             self.err.get_or_insert(err);
             #[cfg(windows)]
-            Self::unlink_bin_or_shim(
+            Self::unlink_shim(
                 abs_dest,
-                (global || Self::is_behind_link(&mut self.is_behind_link, self.node_modules_path))
-                    .then_some(&b""[..]),
+                global || Self::is_behind_link(&mut self.is_behind_link, self.node_modules_path),
             );
             if let Some(seen) = self.seen.as_deref_mut() {
                 seen.remove(abs_dest.as_bytes());
@@ -1857,6 +1975,168 @@ impl<'a> Linker<'a> {
             }
         }
     }
+}
+
+/// The bin names that an installed package declares, taken from its package.json before
+/// another package takes its place.
+pub struct OutgoingBins {
+    /// Each name, then a NUL.
+    names: Vec<u8>,
+}
+
+impl OutgoingBins {
+    /// `root` is the parsed package.json of the package in `package_dir`, which is absolute
+    /// and installed as `alias`. `None`: it declares no bin.
+    pub fn from_json(root: &Expr, alias: &[u8], package_dir: &[u8]) -> Option<OutgoingBins> {
+        let bin_expr = root.get(b"bin");
+        // As `Package::parse` reads it: an object, or a string with text, is the whole answer.
+        let directories_bin = match &bin_expr {
+            Some(bin_expr)
+                if matches!(
+                    bin_expr.data,
+                    ExprData::EObject(_) | ExprData::EObjectJSON(_)
+                ) || bin_expr
+                    .as_utf8_string_literal()
+                    .is_some_and(|file| !file.is_empty()) =>
+            {
+                None
+            }
+            _ => root.get(b"directories").and_then(|dirs| dirs.get(b"bin")),
+        };
+
+        let mut string_buf = Vec::new();
+        let mut extern_strings = Vec::new();
+        let mut string_pool = bun_semver::string::StringPool::default();
+        let mut buf = bun_semver::string::Buf {
+            bytes: &mut string_buf,
+            pool: &mut string_pool,
+        };
+        let bin = bun_core::handle_oom(match (&directories_bin, &bin_expr) {
+            (Some(dir_expr), _) => Bin::parse_append_from_directories(dir_expr, &mut buf),
+            (None, Some(bin_expr)) => Bin::parse_append(bin_expr, &mut buf, &mut extern_strings),
+            (None, None) => return None,
+        });
+
+        let mut names = Vec::new();
+        let mut push = |name: &[u8]| {
+            names.extend_from_slice(name);
+            names.push(0);
+        };
+        bin.for_each_name(alias, package_dir, &string_buf, &extern_strings, &mut push);
+        // A registry stores a string `bin` under the name of the package, and the lockfile has
+        // it from there: that link has the name of the package, not of the folder.
+        let name_expr = root.get(b"name");
+        if bin.tag == Tag::File
+            && let Some(name) = name_expr.as_ref().and_then(Expr::as_utf8_string_literal)
+        {
+            let name = normalized_bin_name(name);
+            if !name.is_empty() && name != Dependency::unscoped_package_name(alias) {
+                push(name);
+            }
+        }
+        (!names.is_empty()).then_some(OutgoingBins { names })
+    }
+
+    /// `contents` is the package.json of the package in `package_dir`.
+    pub fn parse(contents: &[u8], alias: &[u8], package_dir: &[u8]) -> Option<OutgoingBins> {
+        // Most packages declare no bin. A file without the key needs no parse.
+        if !strings::contains(contents, b"\"bin\"") {
+            return None;
+        }
+        let source = bun_ast::Source::init_path_string(b"package.json", contents);
+        let mut log = bun_ast::Log::init();
+        crate::initialize_store();
+        let json = crate::bun_json::ParsedJson::parse_package_json(&source, &mut log).ok()?;
+        Self::from_json(&json.root, alias, package_dir)
+    }
+
+    /// Reads the package.json of the package in `package_dir`.
+    pub fn read(alias: &[u8], package_dir: &[u8]) -> Option<OutgoingBins> {
+        let mut path_buf = path::path_buffer_pool::get();
+        let package_json_path = join_z_checked::<PlatformAuto>(
+            package_dir,
+            path_buf.as_mut_slice(),
+            &[b"package.json"],
+        )?;
+        let contents = sys::File::read_from(Fd::cwd(), package_json_path.as_bytes()).ok()?;
+        Self::parse(&contents, alias, package_dir)
+    }
+
+    /// Unlinks the names that `incoming` does not declare. `incoming` is the bin of the
+    /// package that is now installed as `alias` in `node_modules_path`. Only a link into
+    /// that package goes: a name that another package or the user took stays.
+    /// `global_bin_path`: the links of the package are there too.
+    #[cold]
+    pub fn unlink_dropped(
+        &self,
+        incoming: &Bin,
+        string_buf: &[u8],
+        extern_strings: &[ExternalString],
+        alias: &[u8],
+        node_modules_path: &[u8],
+        global_bin_path: Option<&[u8]>,
+    ) {
+        let node_modules_path = strings::without_trailing_slash(node_modules_path);
+        let mut package_dir_buf = path::path_buffer_pool::get();
+        let Some(package_dir) = resolve_path::join_abs_string_buf_checked::<PlatformAuto>(
+            node_modules_path,
+            package_dir_buf.as_mut_slice(),
+            &[alias],
+        ) else {
+            return;
+        };
+
+        let mut dropped: Vec<&[u8]> = strings::tokenize(&self.names, b"\0").collect();
+        if !incoming.for_each_name(
+            alias,
+            package_dir,
+            string_buf,
+            extern_strings,
+            &mut |declared| dropped.retain(|name| *name != declared),
+        ) {
+            return;
+        }
+
+        let mut dest_buf = path::path_buffer_pool::get();
+        for name in dropped {
+            let local = [node_modules_path, b".bin".as_slice(), name];
+            let global = global_bin_path.map(|dir| [strings::without_trailing_slash(dir), name]);
+            for components in [Some(&local[..]), global.as_ref().map(|global| &global[..])]
+                .into_iter()
+                .flatten()
+            {
+                let Some(abs_dest) = bin_dest(dest_buf.as_mut_slice(), components) else {
+                    continue;
+                };
+                bun_output::scoped_log!(
+                    BinLinker,
+                    "dropped bin {}",
+                    bstr::BStr::new(abs_dest.as_bytes())
+                );
+                Linker::unlink_bin_or_shim(abs_dest, Some(package_dir));
+            }
+        }
+    }
+}
+
+/// Joins `components` with separators, as `Linker::link` writes a destination.
+/// `None` when the path, its NUL and the longest shim suffix do not fit in `buf`.
+fn bin_dest<'a>(buf: &'a mut [u8], components: &[&[u8]]) -> Option<&'a ZStr> {
+    let mut len = 0;
+    for component in components {
+        let start = if len > 0 { len + 1 } else { 0 };
+        let end = start + component.len();
+        if end + b".bunx".len() >= buf.len() {
+            return None;
+        }
+        if len > 0 {
+            buf[len] = SEP;
+        }
+        buf[start..end].copy_from_slice(component);
+        len = end;
+    }
+    buf[len] = 0;
+    Some(ZStr::from_buf(buf, len))
 }
 
 /// The installers only link the bins of packages that the command names or installs. This links
