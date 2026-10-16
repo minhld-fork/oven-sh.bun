@@ -508,6 +508,38 @@ test.concurrent("extglob and brace sequence workspace patterns", async () => {
   expect(Object.keys(lockfile.workspaces).sort()).toEqual(["", ...good].sort());
 });
 
+test.concurrent("workspace patterns with a group that crosses a separator", async () => {
+  using ctx = await setupTest();
+  const { packageDir, env } = ctx;
+  const good = ["apps/web", "packages/pkg1", "packages/pkg2", "tools/cli", "libs/a/core"];
+  // Installing any of these would fail.
+  const excluded = ["apps/other", "tools/internal", "libs/b/core"];
+  await Promise.all([
+    write(
+      join(packageDir, "package.json"),
+      JSON.stringify({
+        name: "root",
+        workspaces: ["{apps/web,packages/*}", "@(tools/cli|libs/a/*)"],
+      }),
+    ),
+    ...good.map(dir =>
+      write(join(packageDir, dir, "package.json"), JSON.stringify({ name: dir.replaceAll("/", "-") })),
+    ),
+    ...excluded.map(dir =>
+      write(
+        join(packageDir, dir, "package.json"),
+        JSON.stringify({ name: dir.replaceAll("/", "-"), dependencies: { "doesnt-exist-oops": "1.2.3" } }),
+      ),
+    ),
+  ]);
+
+  const { exited } = await runBunInstall(env, packageDir);
+  expect(await exited).toBe(0);
+
+  const lockfile = Bun.JSONC.parse(await file(join(packageDir, "bun.lock")).text()) as { workspaces: object };
+  expect(Object.keys(lockfile.workspaces).sort()).toEqual(["", ...good].sort());
+});
+
 test("dependency on same name as workspace and dist-tag", async () => {
   using ctx = await setupTest();
   const { packageDir, env } = ctx;

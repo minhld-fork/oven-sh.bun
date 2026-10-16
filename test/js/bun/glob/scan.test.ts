@@ -24,7 +24,7 @@ import { Glob, GlobScanOptions } from "bun";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { execSync } from "child_process";
 import fg from "fast-glob";
-import { bunEnv, bunExe, isLinux, isRoot, isWindows, tempDir, tempDirWithFiles, tmpdirSync } from "harness";
+import { bunEnv, bunExe, isDebug, isLinux, isRoot, isWindows, tempDir, tempDirWithFiles, tmpdirSync } from "harness";
 import * as fs from "node:fs";
 import * as path from "path";
 import { createTempDirectoryWithBrokenSymlinks, prepareEntries, tempFixturesDir } from "./util";
@@ -1180,6 +1180,18 @@ describe.skipIf(!canCreateDirSymlink)("literal path segment through a symlinked 
     expect(norm(result)).toEqual(["file.txt", "loop/file.txt"]);
   });
 
+  test("a `..` after a symlinked directory is the parent of its target", () => {
+    using dir = tempDir("glob-scan-symlink-dotdot", {
+      "real/nested/deep.txt": "x",
+      "other/file.txt": "x",
+    });
+    fs.symlinkSync(path.join("real", "nested"), path.join(String(dir), "linkdir"), "dir");
+    const cwd = String(dir);
+    // `linkdir` is `real/nested`, so `linkdir/..` is `real`, not the directory that holds the link.
+    expect(norm([...new Glob("linkdir/../nested/deep.txt").scanSync({ cwd })])).toEqual(["linkdir/../nested/deep.txt"]);
+    expect(norm([...new Glob("linkdir/../other/file.txt").scanSync({ cwd })])).toEqual([]);
+  });
+
   test("async scan resolves a literal path through a symlink", async () => {
     using dir = makeTree("glob-scan-symlink-literal-async");
     const result = await Array.fromAsync(
@@ -1280,6 +1292,16 @@ describe("what a `**` component leads to", () => {
     });
   });
 
+  // A `**` stays active beside the component after it, so a `.` or `..` is one of several active components.
+  test.each([
+    ["**/a/./b", ["p/a/./b"]],
+    ["**/a/./c/d", ["p/a/./c/d"]],
+    ["**/a/../q/z", ["p/a/../q/z"]],
+  ])("a `.` or `..` after a `**`: %j", (pattern, expected) => {
+    using dir = tree("glob-scan-globstar-dots", ["p/a/b", "p/a/c/d", "p/q/z"]);
+    expect(scan(pattern, String(dir))).toEqual(expected);
+  });
+
   test("an empty pattern matches nothing and does not open the cwd", () => {
     using dir = tree("glob-scan-empty-pattern", ["f"]);
     expect(scan("", String(dir))).toEqual([]);
@@ -1354,6 +1376,436 @@ describe("extglob and brace sequences", () => {
     expect(scan("**/!(x|page).js", cwd)).toEqual(["a.js", "a.test.js", "b.js", "c.js"]);
     expect(scan("app/(marketing)/*.js", cwd)).toEqual(["app/(marketing)/page.js"]);
     expect(scan("app/(marketing)/**", cwd)).toEqual(["app/(marketing)/page.js"]);
+  });
+});
+
+// A group with a `/` inside it, or with a `**` as an alternative, is more than one directory level:
+// `src/{a,b/c}/index.ts` names `src/a/index.ts` and `src/b/c/index.ts`.
+describe("a group that crosses a path separator", () => {
+  const norm = (paths: string[]) => paths.map(p => p.replaceAll("\\", "/")).sort();
+  const scan = (pattern: string, cwd: string, opts: GlobScanOptions = {}) =>
+    norm([...new Glob(pattern).scanSync({ cwd, ...opts })]);
+  const tree = (prefix: string, files: string[]) => tempDir(prefix, Object.fromEntries(files.map(f => [f, ""])));
+  const files = [
+    "src/a/index.ts",
+    "src/b/c/index.ts",
+    "src/index.ts",
+    "svc/src/env.ts",
+    "svc/env.ts",
+    "packages/app/src/index.ts",
+    "packages/lib/index.ts",
+    "README.md",
+    "x.js",
+    "a/x.js",
+    "a/a/x.js",
+  ];
+  const underSrc = ["src/a/index.ts", "src/b/c/index.ts", "src/index.ts"];
+
+  // [pattern, what it lists, its alternatives written out]
+  const rows: [string, string[], string[]][] = [
+    ["src/{a,b/c}/index.ts", ["src/a/index.ts", "src/b/c/index.ts"], ["src/a/index.ts", "src/b/c/index.ts"]],
+    ["svc/{src/env.ts,env.ts}", ["svc/env.ts", "svc/src/env.ts"], ["svc/src/env.ts", "svc/env.ts"]],
+    [
+      "{packages/app/src,src}/index.ts",
+      ["packages/app/src/index.ts", "src/index.ts"],
+      ["packages/app/src/index.ts", "src/index.ts"],
+    ],
+    ["{svc/env.ts,README.md}", ["README.md", "svc/env.ts"], ["svc/env.ts", "README.md"]],
+    ["src/@(a|b/c)/index.ts", ["src/a/index.ts", "src/b/c/index.ts"], ["src/a/index.ts", "src/b/c/index.ts"]],
+    ["@(a/x|a/a/x).js", ["a/a/x.js", "a/x.js"], ["a/x.js", "a/a/x.js"]],
+    [
+      "@(packages/app/src|src)/index.ts",
+      ["packages/app/src/index.ts", "src/index.ts"],
+      ["packages/app/src/index.ts", "src/index.ts"],
+    ],
+    // A group in a group.
+    [
+      "{packages/{app/src,lib},src}/index.ts",
+      ["packages/app/src/index.ts", "packages/lib/index.ts", "src/index.ts"],
+      ["packages/app/src/index.ts", "packages/lib/index.ts", "src/index.ts"],
+    ],
+    [
+      "{packages/@(app/src|lib),src}/index.ts",
+      ["packages/app/src/index.ts", "packages/lib/index.ts", "src/index.ts"],
+      ["packages/app/src/index.ts", "packages/lib/index.ts", "src/index.ts"],
+    ],
+    // Two groups.
+    ["{src,svc}/{a/index.ts,env.ts}", ["src/a/index.ts", "svc/env.ts"], ["{src,svc}/a/index.ts", "{src,svc}/env.ts"]],
+    ["{a,a/a}/?(x.js|zz/y)", ["a/a/x.js", "a/x.js"], ["a/x.js", "a/zz/y", "a/a/x.js", "a/a/zz/y"]],
+    // A group that starts or ends inside a path segment.
+    ["s{rc/a,vc/src}/*.ts", ["src/a/index.ts", "svc/src/env.ts"], ["src/a/*.ts", "svc/src/*.ts"]],
+    ["sr{c/a/in,c/in}dex.ts", ["src/a/index.ts", "src/index.ts"], ["src/a/index.ts", "src/index.ts"]],
+    ["{*.md,src/**/*.ts}", ["README.md", ...underSrc], ["*.md", "src/**/*.ts"]],
+    ["{*,svc/**/*}.{md,ts}", ["README.md", "svc/env.ts", "svc/src/env.ts"], ["*.{md,ts}", "svc/**/*.{md,ts}"]],
+    // A `**` in an alternative, and an alternative that is a `**`.
+    ["{src/**,svc/**}", [...underSrc, "svc/env.ts", "svc/src/env.ts"], ["src/**", "svc/**"]],
+    ["src/{a,b/**}/index.ts", ["src/a/index.ts", "src/b/c/index.ts"], ["src/a/index.ts", "src/b/**/index.ts"]],
+    ["**/{b/c,a}/*.ts", ["src/a/index.ts", "src/b/c/index.ts"], ["**/b/c/*.ts", "**/a/*.ts"]],
+    ["src/{**,zzz}/index.ts", underSrc, ["src/**/index.ts", "src/zzz/index.ts"]],
+    // An optional group, an empty alternative, and an alternative that ends with a separator.
+    ["src/?(b/c/)index.ts", ["src/b/c/index.ts", "src/index.ts"], ["src/index.ts", "src/b/c/index.ts"]],
+    ["?(svc/)src/*.ts", ["src/index.ts", "svc/src/env.ts"], ["src/*.ts", "svc/src/*.ts"]],
+    ["?(a/)x.js", ["a/x.js", "x.js"], ["x.js", "a/x.js"]],
+    ["src/{,b/c}/index.ts", ["src/b/c/index.ts", "src/index.ts"], ["src/index.ts", "src/b/c/index.ts"]],
+    ["src{,/a}/index.ts", ["src/a/index.ts", "src/index.ts"], ["src/index.ts", "src/a/index.ts"]],
+    ["{src/,svc/src/}*.ts", ["src/index.ts", "svc/src/env.ts"], ["src/*.ts", "svc/src/*.ts"]],
+    // One alternative is a group too.
+    ["{src/*.ts}", ["src/index.ts"], ["src/*.ts"]],
+    ["svc/{src/env.ts}", ["svc/src/env.ts"], ["svc/src/env.ts"]],
+    // `!(..)` covers one segment, so a `/` in it is never met. It stays one component.
+    ["!(a/b)/index.ts", ["src/index.ts"], ["*/index.ts"]],
+    ["src/!(b/c)/index.ts", ["src/a/index.ts"], ["src/!(b)/index.ts"]],
+  ];
+
+  describe.each(["scanSync", "scan"] as const)("%s", method => {
+    test.each(rows)("%j", async (pattern, expected, writtenOut) => {
+      using dir = tree("glob-scan-group-separator", files);
+      const cwd = String(dir);
+      const run = async (pattern: string) =>
+        method === "scan" ? norm(await Array.fromAsync(new Glob(pattern).scan({ cwd }))) : scan(pattern, cwd);
+
+      expect(await run(pattern)).toEqual(expected);
+      // The row itself: the group is a choice between those patterns.
+      expect([...new Set((await Promise.all(writtenOut.map(run))).flat())].sort()).toEqual(expected);
+    });
+  });
+
+  // A group that repeats can cross any number of separators. Below it, the walker lists what match() accepts.
+  describe("a group that repeats", () => {
+    const repeated = [...files, ".a/x.js", ".a/.a/x.js"];
+    const everything = (dir: string) => scan("**", dir, { dot: true, onlyFiles: false });
+
+    test.each([
+      ["+(a/)x.js", {}, ["a/a/x.js", "a/x.js"]],
+      ["*(a/)x.js", {}, ["a/a/x.js", "a/x.js", "x.js"]],
+      ["a/+(a/)x.js", {}, ["a/a/x.js"]],
+      ["src/*(b/|c/)index.ts", {}, ["src/b/c/index.ts", "src/index.ts"]],
+      ["**/+(a/)x.js", {}, ["a/a/x.js", "a/x.js"]],
+      ["{svc,+(a/)x}*", {}, ["a/a/x.js", "a/x.js"]],
+      ["+(a/)*", { onlyFiles: false }, ["a/a", "a/a/x.js", "a/x.js"]],
+      // The pattern can end with the separator of the group: that is a directory.
+      ["a/+(a/)", { onlyFiles: false }, ["a/a"]],
+      ["a/*(a/)", { onlyFiles: false }, ["a", "a/a"]],
+      ["a/*(a/)", {}, []],
+      // A `*` does not match a name that starts with `.`, and a name that is written out does.
+      ["+(*/)x.js", {}, ["a/a/x.js", "a/x.js"]],
+      ["+(*/)x.js", { dot: true }, [".a/.a/x.js", ".a/x.js", "a/a/x.js", "a/x.js"]],
+      ["+(.a/)x.js", {}, [".a/.a/x.js", ".a/x.js"]],
+    ] as [string, GlobScanOptions, string[]][])("%j with %j", (pattern, opts, expected) => {
+      using dir = tree("glob-scan-group-repeat", repeated);
+      expect(scan(pattern, String(dir), opts)).toEqual(expected);
+      const glob = new Glob(pattern);
+      expect(everything(String(dir)).filter(it => glob.match(it) || glob.match(it + "/"))).toEqual(
+        expect.arrayContaining(expected),
+      );
+    });
+
+    // What is before the group does not change what the group matches. With `absolute`, a `.` or `..` is not in the paths.
+    test.each([
+      ["*(a/)x.js", ["a/a/x.js", "a/x.js", "x.js"], ["a/a/x.js", "a/x.js", "x.js"]],
+      ["./*(a/)x.js", ["./a/a/x.js", "./a/x.js", "./x.js"], ["a/a/x.js", "a/x.js", "x.js"]],
+      ["src/../+(a/)x.js", ["src/../a/a/x.js", "src/../a/x.js"], ["a/a/x.js", "a/x.js"]],
+      ["*/+(a/)x.js", ["a/a/x.js"], ["a/a/x.js"]],
+      ["**/a/*(a/)x.js", ["a/a/x.js", "a/x.js"], ["a/a/x.js", "a/x.js"]],
+    ])("after %j, and with absolute: true", (pattern, relative, absolute) => {
+      using dir = tree("glob-scan-group-repeat", repeated);
+      const cwd = String(dir).replaceAll("\\", "/");
+      expect(scan(pattern, String(dir))).toEqual(relative);
+      expect(scan(pattern, String(dir), { absolute: true })).toEqual(absolute.map(it => `${cwd}/${it}`));
+    });
+  });
+
+  test("match() accepts what the scan lists", () => {
+    using dir = tree("glob-scan-group-separator", files);
+    // match() does not fold the `//` that an empty alternative leaves.
+    const foldsSeparators = ["src/{,b/c}/index.ts"];
+    const listed = rows.filter(([pattern]) => !foldsSeparators.includes(pattern));
+    expect(
+      listed.map(([pattern, expected]) => [pattern, expected.filter(file => new Glob(pattern).match(file))]),
+    ).toEqual(listed.map(([pattern, expected]) => [pattern, expected]));
+  });
+
+  test("a class is read before a group", () => {
+    using dir = tree("glob-scan-group-class", ["ax/y", "bx/y"]);
+    // `[!]{]` is one class: not `]` and not `{`.
+    expect(scan("[!]{]x/y", String(dir))).toEqual(["ax/y", "bx/y"]);
+    expect(scan("[a{]x/{y,z/w}", String(dir))).toEqual(["ax/y"]);
+  });
+
+  test("two alternatives that are the same give each path once", () => {
+    using dir = tree("glob-scan-group-separator", files);
+    expect([...new Glob("{src/a,src/a}/index.ts").scanSync({ cwd: String(dir) })]).toHaveLength(1);
+    expect([...new Glob("src/{a/index.ts,*/index.ts}").scanSync({ cwd: String(dir) })]).toHaveLength(1);
+  });
+
+  test("directories, with onlyFiles: false", () => {
+    using dir = tree("glob-scan-group-separator", files);
+    const dirs = { onlyFiles: false };
+    expect(scan("{src/a,svc/src}", String(dir), dirs)).toEqual(["src/a", "svc/src"]);
+    expect(scan("src/{a,b/c}/", String(dir), dirs)).toEqual(["src/a", "src/b/c"]);
+    expect(scan("{src/b,svc}/*", String(dir), dirs)).toEqual(["src/b/c", "svc/env.ts", "svc/src"]);
+    // The pattern can end before the group: `src/` is one of the two.
+    expect(scan("src/{,b/c/}", String(dir), dirs)).toEqual(["src", "src/b/c"]);
+    expect(scan("src/?(b/c/)", String(dir), dirs)).toEqual(["src", "src/b/c"]);
+    expect(scan("src/?(b/c/)", String(dir))).toEqual([]);
+  });
+
+  test("a `.` or `..` in an alternative names another directory", () => {
+    using dir = tree("glob-scan-group-separator", files);
+    expect(scan("./{src/a,svc}/*.ts", String(dir))).toEqual(["./src/a/index.ts", "./svc/env.ts"]);
+    expect(scan("{./src/a,svc}/*.ts", String(dir))).toEqual(["./src/a/index.ts", "svc/env.ts"]);
+    expect(scan("{.,svc/src}/*.md", String(dir))).toEqual(["./README.md"]);
+    expect(scan("src/{a/../b/c,a}/index.ts", String(dir))).toEqual(["src/a/../b/c/index.ts", "src/a/index.ts"]);
+    expect(scan("svc/{../src/a,src}/*.ts", String(dir))).toEqual(["svc/../src/a/index.ts", "svc/src/env.ts"]);
+  });
+
+  test("an absolute pattern, and absolute: true", () => {
+    using dir = tree("glob-scan-group-separator", files);
+    const cwd = String(dir).replaceAll("\\", "/");
+    const expected = [`${cwd}/src/a/index.ts`, `${cwd}/src/b/c/index.ts`];
+    expect(scan(`${cwd}/src/{a,b/c}/index.ts`, String(dir))).toEqual(expected);
+    expect(scan(`${cwd}/{src/a,src/b/c}/*.ts`, String(dir))).toEqual(expected);
+    expect(scan("src/@(a|b/c)/index.ts", String(dir), { absolute: true })).toEqual(expected);
+  });
+
+  // As in a shell: `{/a,b}/x` is `/a/x` and `b/x`. The absolute one is not below the cwd, so it is a walk of its own.
+  test("an alternative that is an absolute path", () => {
+    const files = ["one/a/x.js", "two/b/y.js", "two/b/y/z1", "two/b/y/y/z2", "cwd/rel/z.js", "top.js"];
+    using dir = tree("glob-scan-group-absolute", files);
+    const root = String(dir).replaceAll("\\", "/");
+    const cwd = path.join(String(dir), "cwd");
+    const [x, y] = [`${root}/one/a/x.js`, `${root}/two/b/y.js`];
+    expect(scan(`{${root}/one/a,${root}/two/b}/*.js`, cwd)).toEqual([x, y]);
+    expect(scan(`@(${root}/one/a|${root}/two/b)/*.js`, cwd)).toEqual([x, y]);
+    expect(scan(`{${root}/one,${root}/two}/**/*.js`, cwd)).toEqual([x, y]);
+    expect(scan(`{${root}/{one/a,two/b},rel}/*.js`, cwd)).toEqual([x, y, "rel/z.js"]);
+    expect(scan(`{${root}/one/a,rel}/*.js`, cwd)).toEqual([x, "rel/z.js"]);
+    expect(scan(`{${root}/one/a,rel}/*.js`, cwd, { absolute: true })).toEqual([`${root}/cwd/rel/z.js`, x]);
+    expect(scan(`{${root}/one/a/x.js,rel/z.js}`, cwd)).toEqual([x, "rel/z.js"]);
+    expect(scan(`{${root}/one,rel}`, cwd, { onlyFiles: false })).toEqual([`${root}/one`, "rel"]);
+    // Two alternatives that start in one directory list a path once.
+    expect(scan(`{${root}/one/a/*.js,${root}/one/a/x.*}`, cwd)).toEqual([x]);
+    // A group that repeats is matched below the directory of its alternative.
+    const repeated = [`${root}/two/b/y/y/z2`, `${root}/two/b/y/z1`];
+    expect(scan(`{${root}/two/b,rel}/+(y/)z*`, cwd)).toEqual(repeated);
+    expect(scan(`{${root}/two/b/+(y/)z*,rel/*.js}`, cwd)).toEqual([...repeated, "rel/z.js"]);
+  });
+
+  test("an absolute alternative whose directory is not there matches nothing", () => {
+    using dir = tree("glob-scan-group-absolute", ["two/b/y.js", "top.js"]);
+    const root = String(dir).replaceAll("\\", "/");
+    const y = `${root}/two/b/y.js`;
+    expect(scan(`{${root}/missing,${root}/top.js/x,${root}/two/b}/*.js`, String(dir))).toEqual([y]);
+    // No alternative is below the cwd, so a cwd that does not exist is not an error.
+    expect(scan(`{${root}/missing,${root}/two/b}/*.js`, path.join(String(dir), "missing"))).toEqual([y]);
+    expect(scan(`{${root}/missing/a,${root}/missing/b}/*.js`, String(dir))).toEqual([]);
+  });
+
+  test("a cwd that does not exist is an error", () => {
+    using dir = tree("glob-scan-group-separator", files);
+    const cwd = path.join(String(dir), "missing");
+    expect(() => [...new Glob("{src/a,svc}/*.ts").scanSync({ cwd })]).toThrow(
+      expect.objectContaining({ code: "ENOENT" }),
+    );
+  });
+
+  test.skipIf(!isWindows)("a backslash is a separator in a group too", () => {
+    using dir = tree("glob-scan-group-separator", files);
+    expect(scan("src\\{a,b\\c}\\index.ts", String(dir))).toEqual(["src/a/index.ts", "src/b/c/index.ts"]);
+    expect(scan("@(packages\\app\\src|src)\\index.ts", String(dir))).toEqual([
+      "packages/app/src/index.ts",
+      "src/index.ts",
+    ]);
+  });
+
+  test("a name that an alternative spells out is explicit", () => {
+    using dir = tree("glob-scan-group-dot", [...files, ".github/workflows/ci.yml", ".vscode/x.json"]);
+    // `.github` starts with a dot in the pattern, so `dot: true` is not necessary. A `*` still skips `.vscode`.
+    expect(scan("{.github/workflows,src}/*", String(dir))).toEqual([".github/workflows/ci.yml", "src/index.ts"]);
+    expect(scan("{.github/workflows,*}/*.{yml,json}", String(dir))).toEqual([".github/workflows/ci.yml"]);
+    expect(scan("{.vscode,.github/workflows}/*", String(dir))).toEqual([".github/workflows/ci.yml", ".vscode/x.json"]);
+    // Also when text follows the group in the same path segment.
+    using glued = tree("glob-scan-group-dot", [".af", "bf", "c/af", "xf"]);
+    expect(scan("{.a,b,c/a}f", String(glued))).toEqual([".af", "bf", "c/af"]);
+  });
+
+  describe.skipIf(!canCreateDirSymlink)("symlinks", () => {
+    function makeTree() {
+      const dir = tree("glob-scan-group-symlink", ["real/file.txt", "plain/file.txt", "f.txt"]);
+      fs.symlinkSync("real", path.join(String(dir), "dirlink"), "dir");
+      fs.symlinkSync("f.txt", path.join(String(dir), "filelink"), "file");
+      fs.symlinkSync("missing", path.join(String(dir), "broken"), "file");
+      return dir;
+    }
+
+    test("a name that an alternative spells out is followed", () => {
+      using dir = makeTree();
+      expect(scan("{dirlink/file.txt,plain/*.txt}", String(dir))).toEqual(["dirlink/file.txt", "plain/file.txt"]);
+      expect(scan("@(dirlink/*|zz).txt", String(dir))).toEqual(["dirlink/file.txt"]);
+      // A wildcard does not go through the link.
+      expect(scan("{*/file.txt,zz/y}", String(dir))).toEqual(["plain/file.txt", "real/file.txt"]);
+      expect(scan("{*/file.txt,zz/y}", String(dir), { followSymlinks: true })).toEqual([
+        "dirlink/file.txt",
+        "plain/file.txt",
+        "real/file.txt",
+      ]);
+    });
+
+    test.each([
+      // One alternative goes through the link, and one matches the link itself.
+      ["{dirlink/file.txt,*}", {}, ["dirlink/file.txt", "f.txt"]],
+      [
+        "{dirlink/file.txt,*}",
+        { onlyFiles: false },
+        ["broken", "dirlink", "dirlink/file.txt", "f.txt", "filelink", "plain", "real"],
+      ],
+      ["{filelink/x,*link}", { onlyFiles: false }, ["dirlink", "filelink"]],
+      ["{broken/x,b*}", { onlyFiles: false }, ["broken"]],
+      ["{broken/x,b*}", {}, []],
+    ] as [string, GlobScanOptions, string[]][])("%j with %j", (pattern, opts, expected) => {
+      using dir = makeTree();
+      expect(scan(pattern, String(dir), opts)).toEqual(expected);
+    });
+
+    test("a broken link that an alternative goes through is an error with throwErrorOnBrokenSymlink", () => {
+      using dir = makeTree();
+      expect(() => scan("{broken/x,zz/y}", String(dir), { throwErrorOnBrokenSymlink: true })).toThrow(
+        expect.objectContaining({ code: "ENOENT" }),
+      );
+    });
+  });
+
+  test("a `!` that starts an alternative is a plain character", () => {
+    using dir = tree("glob-scan-group-bang", ["!x/a", "y/b", "z/a"]);
+    expect(scan("{!x/a,y/b}", String(dir))).toEqual(["!x/a", "y/b"]);
+    expect(scan("@(!x|y)/{a,b/c}", String(dir))).toEqual(["!x/a"]);
+  });
+
+  test("a group that is not closed is plain text", () => {
+    using dir = tree("glob-scan-group-unclosed", ["{a,b/c", "a", "b/c"]);
+    expect(scan("{a,b/c", String(dir))).toEqual(["{a,b/c"]);
+  });
+
+  test.each([11, 14, 40])("%d groups in a row", count => {
+    const repeat = (text: string) => Array.from({ length: count }, () => text).join("/");
+    using dir = tree("glob-scan-group-row", [`${repeat("a/q")}/f`, `${repeat("b")}/f`]);
+    expect(scan(`${repeat("{a/q,b}")}/f`, String(dir))).toEqual([`${repeat("a/q")}/f`, `${repeat("b")}/f`]);
+  });
+
+  test("groups that are adjacent in one path segment", () => {
+    using dir = tree("glob-scan-group-adjacent", ["a/1d/2", "a/1f", "cd/2", "cf"]);
+    expect(scan("{a/1,c}{d/2,f}", String(dir))).toEqual(["a/1d/2", "a/1f", "cd/2", "cf"]);
+    expect(scan("@(a/1|c)@(d/2|f)", String(dir))).toEqual(["a/1d/2", "a/1f", "cd/2", "cf"]);
+  });
+
+  test.each([42, 43, 300])("a list of %d paths in one group", count => {
+    const paths = Array.from({ length: count }, (_, i) => `d${i}/e/f${i}.ts`);
+    using dir = tree("glob-scan-group-list", paths);
+    expect(scan(`{${paths.join(",")}}`, String(dir))).toEqual([...paths].sort());
+  });
+
+  // Each of these took seconds and gigabytes when every combination of alternatives got its own components.
+  test("alternatives share what follows them", () => {
+    using dir = tree("glob-scan-group-shared", ["x", "a/x", "a/b/x", "a0/q/b0/x", "a39/b39/x"]);
+    expect(scan(Buffer.alloc(30 * 9, "{**/,**/}").toString() + "x", String(dir))).toEqual([
+      "a/b/x",
+      "a/x",
+      "a0/q/b0/x",
+      "a39/b39/x",
+      "x",
+    ]);
+    expect(scan("a" + Buffer.alloc(24 * 5, "{/,/}").toString() + "x", String(dir))).toEqual(["a/x"]);
+    const list = (item: (i: number) => string) => `{${Array.from({ length: 40 }, (_, i) => item(i))}}`;
+    expect(scan(`${list(i => `a${i}/**`)}/${list(i => `b${i}/x`)}`, String(dir))).toEqual(["a0/q/b0/x", "a39/b39/x"]);
+    expect(scan(`${list(i => `a${i}/`)}${list(i => `b${i}/x`)}`, String(dir))).toEqual(["a39/b39/x"]);
+    const nested = Buffer.alloc(2000 * 3, "{a/").toString() + "x" + Buffer.alloc(2000 * 3, ",b}").toString();
+    expect(scan(nested, String(dir))).toEqual([]);
+  });
+
+  // Two groups in one path segment multiply. Past a bound the walker matches whole paths, as for a group that repeats.
+  test("more combinations than the walker makes components for", () => {
+    using dir = tree("glob-scan-group-product", ["a/57/b", "a/57b", "a/5/7/b", "a/123/b"]);
+    const list = (count: number, item: (i: number) => string) =>
+      `{${Array.from({ length: count }, (_, i) => item(i))}}`;
+    const product = (count: number) => list(count, i => `a/${i}`) + list(count, i => `${i}/b`);
+    expect(scan(product(10), String(dir))).toEqual(["a/57/b"]);
+    expect(scan(product(100), String(dir))).toEqual(["a/123/b", "a/57/b"]);
+    expect(scan(product(1000), String(dir))).toEqual(["a/123/b", "a/57/b"]);
+  });
+
+  test.skipIf(!isDebug)("each directory is read once", async () => {
+    using dir = tree("glob-scan-group-reads", files);
+    const script = `for (const pattern of JSON.parse(process.argv[1])) { console.log("PATTERN"); [...new Bun.Glob(pattern).scanSync({ cwd: process.argv[2] })]; }`;
+    const root = String(dir).replaceAll("\\", "/");
+    const patterns = [
+      "src/{a,b/c}/index.ts",
+      "{packages/app/src,src}/index.ts",
+      "**/{b/c,a}/*.ts",
+      "{src/**,svc/**}",
+      // Two absolute alternatives that start in one directory.
+      `{${root}/src/a/*.ts,${root}/src/a/index.*}`,
+    ];
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", script, JSON.stringify(patterns), String(dir)],
+      env: { ...bunEnv, BUN_DEBUG_QUIET_LOGS: undefined, BUN_DEBUG_Glob: "1" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    const reads = (stdout + stderr)
+      .split("PATTERN")
+      .slice(1)
+      .map(log => {
+        const read = [...log.matchAll(/Transition\(dirpath=([^,]*),/g)].map(match => match[1].replaceAll("\\", "/"));
+        return { count: read.length, distinct: new Set(read).size };
+      });
+    expect(reads).toEqual([
+      { count: 3, distinct: 3 },
+      { count: 3, distinct: 3 },
+      { count: 13, distinct: 13 },
+      { count: 7, distinct: 7 },
+      { count: 1, distinct: 1 },
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
+  // Seeded, so a failure names its pattern. The oracle is the scan of each alternative written out.
+  test("patterns from a seed list what their alternatives list", () => {
+    using dir = tree("glob-scan-group-seeded", files);
+    const cwd = String(dir);
+    let state = 0x2f6e2b1;
+    const random = () => {
+      state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+      return state / 0x100000000;
+    };
+    const pick = <T>(items: T[]) => items[Math.floor(random() * items.length)];
+    const others = ["zz", "*", "**", "src/b", "a/a", "svc", "b/c", "*/c", "packages/*", "", "**/a", "svc/src"];
+    let crossing = 0;
+    for (let i = 0; i < 150; i++) {
+      // Some segments of a real path become one alternative of a group.
+      const segments = pick(files).split("/");
+      const from = Math.floor(random() * segments.length);
+      const to = from + 1 + Math.floor(random() * (segments.length - from));
+      const [before, after] = [segments.slice(0, from), segments.slice(to)];
+      const alternatives = [segments.slice(from, to).join("/")];
+      while (alternatives.length < 2 || random() < 0.3) {
+        alternatives.splice(Math.floor(random() * (alternatives.length + 1)), 0, pick(others));
+      }
+      const open = pick(["{", "{", "@(", "?("]);
+      const group = open + alternatives.join(open === "{" ? "," : "|") + (open === "{" ? "}" : ")");
+      const pattern = [...before, group, ...after].join("/");
+      // An empty segment is skipped.
+      const writtenOut = [...alternatives, ...(open === "?(" ? [""] : [])]
+        .map(alternative => [...before, alternative, ...after].join("/").replace(/\/\/+/g, "/"))
+        .filter(written => written !== "");
+      // A separator at the start makes an alternative absolute: that is the root directory of the machine, not this tree.
+      if (writtenOut.some(written => written.startsWith("/"))) continue;
+      const expected = [...new Set(writtenOut.flatMap(written => scan(written, cwd)))].sort();
+      expect({ pattern, listed: scan(pattern, cwd) }).toEqual({ pattern, listed: expected });
+      expect(expected.length).toBeGreaterThan(0);
+      crossing += Number(alternatives.some(alternative => /\/|\*\*/.test(alternative)));
+    }
+    expect(crossing).toBeGreaterThan(100);
   });
 });
 

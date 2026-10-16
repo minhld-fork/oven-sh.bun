@@ -1,4 +1,5 @@
 #![warn(unused_must_use)]
+mod fork;
 #[path = "GlobWalker.rs"]
 pub mod glob_walker;
 pub mod matcher;
