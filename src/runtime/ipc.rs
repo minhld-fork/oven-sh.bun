@@ -5,7 +5,7 @@ use core::mem::size_of;
 use bun_jsc::JsCell;
 use bun_ptr::RefPtr;
 
-use crate::json_line_buffer::JSONLineBuffer;
+use crate::json_line_buffer::{JSONLineBuffer, Line};
 use bun_collections::{ByteVecExt, VecExt};
 use bun_core::{Output, handle_oom};
 use bun_core::{String as BunString, strings};
@@ -153,7 +153,7 @@ impl IncomingBuffer {
     fn init(mode: Mode) -> IncomingBuffer {
         match mode {
             Mode::Advanced => IncomingBuffer::Advanced(Vec::<u8>::default()),
-            Mode::Json => IncomingBuffer::Json(JSONLineBuffer::default()),
+            Mode::Json => IncomingBuffer::Json(JSONLineBuffer::new(json::max_line_len())),
         }
     }
 }
@@ -262,6 +262,10 @@ mod advanced {
     const HEADER_LENGTH: usize = size_of::<IPCMessageType>() + size_of::<u32>();
     // HEADER_LENGTH is a 5-byte compile-time constant; narrowing to u32 is provably safe.
     const HEADER_LENGTH_U32: u32 = HEADER_LENGTH as u32;
+    /// The longest payload that can decode. The deserializer copies the payload into a
+    /// `WTF::Vector<uint8_t>`, which crashes above this many bytes, and the serializer's
+    /// buffer has the same limit, so no sender emits more.
+    const MAX_MESSAGE_LENGTH: u32 = i32::MAX as u32;
     // v2 added `SerializedMessageWithBuffers`. The peer's advertised version is
     // debug-logged, never consulted, so mixed-version pairs only break when a
     // Buffer-bearing message actually crosses to a v1 peer.
@@ -334,7 +338,8 @@ mod advanced {
                 || x == IPCMessageType::SerializedInternalMessage as u8
                 || x == IPCMessageType::SerializedMessageWithBuffers as u8 =>
             {
-                if message_len > u32::MAX - HEADER_LENGTH_U32 {
+                // Refused at the header, before the body is buffered.
+                if message_len > MAX_MESSAGE_LENGTH {
                     return Err(IPCDecodeError::InvalidFormat);
                 }
                 // `header_length + message_len` would be evaluated as u32; a peer-controlled
@@ -453,28 +458,20 @@ mod json {
     // 2 is internal
     // ["[{\d\.] is regular
 
-    pub(super) fn decode_ipc_message(
-        data: &[u8],
-        global_this: &JSGlobalObject,
-        known_newline: Option<u32>,
-    ) -> Result<DecodeIPCMessageResult, IPCDecodeError> {
-        // <tag>{ "foo": "bar"} // tag is 1 or 2
-        let idx: u32 = match known_newline {
-            Some(i) => i,
-            None => {
-                // `strings::index_of_char` returns `Option<u32>`; the caller's
-                // 4-GB-message guard is implicit in that return type.
-                let found =
-                    strings::index_of_char(data, b'\n').ok_or(IPCDecodeError::NotEnoughBytes)?;
-                // Individual IPC messages should not exceed 4GB, and idx+1 must not overflow
-                if found == u32::MAX {
-                    return Err(IPCDecodeError::InvalidFormat);
-                }
-                found
-            }
-        };
+    /// The most bytes a line may have, newline excluded: the JSON text of the longest string
+    /// plus the tag byte of an internal message. The incoming buffer refuses a longer line
+    /// while it is still unfinished.
+    pub(super) fn max_line_len() -> usize {
+        BunString::max_length() + 1
+    }
 
-        let mut json_data = &data[0..idx as usize];
+    /// `line` is one complete line, without its newline.
+    pub(super) fn decode_ipc_message(
+        line: &[u8],
+        global_this: &JSGlobalObject,
+    ) -> Result<DecodedIPCMessage, IPCDecodeError> {
+        // <tag>{ "foo": "bar"} // tag is 1 or 2
+        let mut json_data = line;
 
         #[derive(Copy, Clone, Eq, PartialEq)]
         enum Kind {
@@ -537,14 +534,8 @@ mod json {
         };
 
         match kind {
-            Kind::Regular => Ok(DecodeIPCMessageResult {
-                bytes_consumed: idx + 1,
-                message: DecodedIPCMessage::Data(deserialized),
-            }),
-            Kind::Internal => Ok(DecodeIPCMessageResult {
-                bytes_consumed: idx + 1,
-                message: DecodedIPCMessage::Internal(deserialized),
-            }),
+            Kind::Regular => Ok(DecodedIPCMessage::Data(deserialized)),
+            Kind::Internal => Ok(DecodedIPCMessage::Internal(deserialized)),
         }
     }
 
@@ -587,23 +578,31 @@ mod json {
     }
 }
 
-/// Given potentially unfinished buffer `data`, attempt to decode and process a message from it.
-/// For JSON mode, `known_newline` can be provided to avoid re-scanning for the newline delimiter.
-pub(crate) fn decode_ipc_message(
-    mode: Mode,
-    data: &[u8],
-    global: &JSGlobalObject,
-    known_newline: Option<u32>,
-) -> Result<DecodeIPCMessageResult, IPCDecodeError> {
-    // The previous message's JS handler may have taken a worker's termination
-    // trap; JSONParse with it pending trips LiteralParser's state assert.
+/// The previous message's JS handler may have taken a worker's termination
+/// trap; JSONParse with it pending trips LiteralParser's state assert.
+fn check_running(global: &JSGlobalObject) -> Result<(), IPCDecodeError> {
     if global.bun_vm().script_execution_status() != bun_jsc::ScriptExecutionStatus::Running {
         return Err(IPCDecodeError::Stopped);
     }
-    match mode {
-        Mode::Advanced => advanced::decode_ipc_message(data, global),
-        Mode::Json => json::decode_ipc_message(data, global, known_newline),
-    }
+    Ok(())
+}
+
+/// Given potentially unfinished advanced-mode buffer `data`, attempt to decode a message from it.
+fn decode_advanced_message(
+    data: &[u8],
+    global: &JSGlobalObject,
+) -> Result<DecodeIPCMessageResult, IPCDecodeError> {
+    check_running(global)?;
+    advanced::decode_ipc_message(data, global)
+}
+
+/// Decode one complete JSON-mode line, given without its newline.
+fn decode_json_line(
+    line: &[u8],
+    global: &JSGlobalObject,
+) -> Result<DecodedIPCMessage, IPCDecodeError> {
+    check_running(global)?;
+    json::decode_ipc_message(line, global)
 }
 
 /// Returns the initialization packet for the given mode. Can be zero-length.
@@ -2244,7 +2243,7 @@ fn handle_ipc_message(
 }
 
 enum DecodeStep {
-    Message(DecodeIPCMessageResult),
+    Message(DecodedIPCMessage),
     Wait,
     Fail(IPCDecodeError),
 }
@@ -2278,19 +2277,33 @@ fn decode_next_json(incoming: &JsCell<IncomingBuffer>, global: &JSGlobalObject) 
         let IncomingBuffer::Json(json_buf) = inc else {
             unreachable!()
         };
-        let Some(msg) = json_buf.next() else {
-            return DecodeStep::Wait;
+        let line = match json_buf.line() {
+            Line::Ready(line) => line,
+            Line::Pending => return DecodeStep::Wait,
+            // Reported like a finished line that is too long to become a string.
+            Line::TooLong => return DecodeStep::Fail(IPCDecodeError::Js(JsError::OutOfMemory)),
         };
-        match decode_ipc_message(Mode::Json, msg.data, global, Some(msg.newline_pos)) {
-            Ok(r) => {
-                let bytes_consumed = r.bytes_consumed;
-                json_buf.consume(bytes_consumed);
-                DecodeStep::Message(r)
+        match decode_json_line(line, global) {
+            Ok(message) => {
+                json_buf.consume_line();
+                DecodeStep::Message(message)
             }
-            Err(IPCDecodeError::NotEnoughBytes) => DecodeStep::Wait,
             Err(e) => DecodeStep::Fail(e),
         }
     })
+}
+
+/// Deliver every complete line buffered in `incoming`, then act on why the loop stopped.
+/// `handle_ipc_message` runs user JS, so no borrow of `incoming` is held across it.
+fn drain_json(send_queue: &SendQueue, global_this: &JSGlobalObject) {
+    loop {
+        match decode_next_json(&send_queue.incoming, global_this) {
+            DecodeStep::Message(message) => {
+                crate::dispatch::fold(handle_ipc_message(send_queue, message, global_this));
+            }
+            step => return finish_decode(send_queue, &step),
+        }
+    }
 }
 
 fn decode_next_advanced(
@@ -2303,7 +2316,7 @@ fn decode_next_advanced(
             unreachable!()
         };
         let slice = &adv_buf.slice()[*slice_start..];
-        match decode_ipc_message(Mode::Advanced, slice, global, None) {
+        match decode_advanced_message(slice, global) {
             Ok(r) => {
                 let consumed = r.bytes_consumed as usize;
                 if consumed < slice.len() {
@@ -2312,7 +2325,7 @@ fn decode_next_advanced(
                     adv_buf.clear();
                     *slice_start = 0;
                 }
-                DecodeStep::Message(r)
+                DecodeStep::Message(r.message)
             }
             Err(IPCDecodeError::NotEnoughBytes) => {
                 // copy the remaining bytes to the start of the buffer
@@ -2334,26 +2347,14 @@ fn on_data2(send_queue: &SendQueue, all_data: &[u8]) {
     match send_queue.mode {
         Mode::Json => {
             // JSON mode: append to buffer (scans only new data for newline),
-            // then process complete messages using next().
+            // then process complete messages.
             send_queue.incoming.with_mut(|inc| {
                 let IncomingBuffer::Json(json_buf) = inc else {
                     unreachable!()
                 };
                 json_buf.append(data);
             });
-
-            loop {
-                match decode_next_json(&send_queue.incoming, &global_this) {
-                    DecodeStep::Message(result) => {
-                        crate::dispatch::fold(handle_ipc_message(
-                            send_queue,
-                            result.message,
-                            &global_this,
-                        ));
-                    }
-                    step => return finish_decode(send_queue, &step),
-                }
-            }
+            drain_json(send_queue, &global_this);
         }
         Mode::Advanced => {
             // Advanced mode: uses length-prefix, no newline scanning needed.
@@ -2366,7 +2367,7 @@ fn on_data2(send_queue: &SendQueue, all_data: &[u8]) {
             });
             if !buffered {
                 loop {
-                    match decode_ipc_message(Mode::Advanced, data, &global_this, None) {
+                    match decode_advanced_message(data, &global_this) {
                         Ok(result) => {
                             let consumed = result.bytes_consumed as usize;
                             crate::dispatch::fold(handle_ipc_message(
@@ -2405,10 +2406,10 @@ fn on_data2(send_queue: &SendQueue, all_data: &[u8]) {
             let mut slice_start: usize = 0;
             loop {
                 match decode_next_advanced(&send_queue.incoming, &global_this, &mut slice_start) {
-                    DecodeStep::Message(result) => {
+                    DecodeStep::Message(message) => {
                         crate::dispatch::fold(handle_ipc_message(
                             send_queue,
-                            result.message,
+                            message,
                             &global_this,
                         ));
                     }
@@ -2498,9 +2499,8 @@ pub(crate) mod IPCHandlers {
             let inc = unsafe { &mut *send_queue.incoming.as_ptr() };
             match inc {
                 IncomingBuffer::Json(json_buf) => {
-                    // SAFETY: libuv writes into this region before notify_written reads.
-                    let spare = unsafe { json_buf.data.uv_alloc_spare_u8(suggested_size) };
-                    &mut spare[..suggested_size]
+                    // SAFETY: libuv writes into this region before on_read commits.
+                    unsafe { json_buf.spare(suggested_size) }
                 }
                 IncomingBuffer::Advanced(adv_buf) => {
                     // SAFETY: libuv writes into this region before on_read commits.
@@ -2525,31 +2525,17 @@ pub(crate) mod IPCHandlers {
 
             match send_queue.mode {
                 Mode::Json => {
-                    // For JSON mode on Windows, use notifyWritten to update length and scan for newlines
+                    // For JSON mode on Windows, commit the read to update length and scan for newlines
                     send_queue.incoming.with_mut(|inc| {
                         let IncomingBuffer::Json(json_buf) = inc else {
                             unreachable!()
                         };
-                        debug_assert!(json_buf.data.len() + nread <= json_buf.data.capacity());
-                        // libuv wrote `nread` bytes at `data[old_len..]` via the
-                        // slice returned from `on_read_alloc`; only the count is
+                        // SAFETY: libuv wrote `nread` bytes into the slice that
+                        // `on_read_alloc` returned from `spare`; only the count is
                         // forwarded.
-                        json_buf.notify_written(nread);
+                        unsafe { json_buf.commit(nread) };
                     });
-
-                    // Process complete messages using next() - avoids O(n²) re-scanning
-                    loop {
-                        match decode_next_json(&send_queue.incoming, &global_this) {
-                            DecodeStep::Message(result) => {
-                                crate::dispatch::fold(handle_ipc_message(
-                                    send_queue,
-                                    result.message,
-                                    &global_this,
-                                ));
-                            }
-                            step => return finish_decode(send_queue, &step),
-                        }
-                    }
+                    drain_json(send_queue, &global_this);
                 }
                 Mode::Advanced => {
                     send_queue.incoming.with_mut(|inc| {
@@ -2566,10 +2552,10 @@ pub(crate) mod IPCHandlers {
                             &global_this,
                             &mut slice_start,
                         ) {
-                            DecodeStep::Message(result) => {
+                            DecodeStep::Message(message) => {
                                 crate::dispatch::fold(handle_ipc_message(
                                     send_queue,
-                                    result.message,
+                                    message,
                                     &global_this,
                                 ));
                             }
