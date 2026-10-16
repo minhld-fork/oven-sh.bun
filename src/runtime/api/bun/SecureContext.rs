@@ -1,7 +1,9 @@
 //! Native backing for `node:tls` `SecureContext`. Owns one BoringSSL
 //! `SSL_CTX*`; every `tls.connect`/`upgradeTLS`/`addContext` that names this
 //! object passes that pointer to listen/connect/adopt, where `SSL_new()`
-//! up-refs it for each socket. Policy (verify mode, reneg limits) is encoded
+//! up-refs it for each socket. A `tls.Server` and a node:http server each build
+//! theirs when they are constructed, and hand it to `Bun.listen` / `Bun.serve`
+//! in place of key material. Policy (verify mode, reneg limits) is encoded
 //! on the SSL_CTX itself in `us_ssl_ctx_from_options`, so the SSL_CTX's own
 //! refcount is the only refcount and a socket safely outlives a GC'd
 //! SecureContext.
@@ -43,7 +45,7 @@ pub(crate) struct SecureContext {
     /// Also `ctx`'s session id context, so `addCACert` folds each added certificate into it.
     pub(crate) digest: Cell<[u8; 32]>,
     /// Approximate cert/key/CA byte length plus the BoringSSL `SSL_CTX` floor
-    /// (~50 KB), so the GC can account for the off-heap allocation.
+    /// (`SSL_CTX_BASE_COST`), so the GC can account for the off-heap allocation.
     pub(crate) extra_memory: usize,
     /// True when `ctx` is a digest-interned `SSL_CTX*` shared with other consumers.
     pub(crate) shared: bool,
@@ -59,6 +61,25 @@ pub(crate) fn js_live_count(_global: &JSGlobalObject, _callframe: &CallFrame) ->
 }
 
 impl SecureContext {
+    /// The `SSL_CTX` of `tls.secureContext`, the option node:tls and node:http hand their
+    /// listener in place of key material. `None` when `tls` names no context.
+    pub(crate) fn from_tls_option(
+        global: &JSGlobalObject,
+        tls: JSValue,
+    ) -> JsResult<Option<boringssl::OwnedSslCtx>> {
+        let Some(value) = tls.get_truthy(global, "secureContext")? else {
+            return Ok(None);
+        };
+        match value.as_class_ref::<SecureContext>() {
+            Some(secure_context) => Ok(Some(secure_context.ctx.clone())),
+            None => Err(global.throw_invalid_argument_type_value(
+                b"secureContext",
+                b"SecureContext",
+                value,
+            )),
+        }
+    }
+
     // Note: no `#[bun_jsc::host_fn]` here — the `Free` shim it emits calls
     // a bare `constructor(...)` which cannot resolve inside an `impl`. The
     // `#[bun_jsc::JsClass]` macro already emits the `<Self>::constructor` shim.
@@ -438,9 +459,17 @@ impl SecureContext {
     pub(crate) fn memory_cost(&self) -> usize {
         core::mem::size_of::<SecureContext>() + self.extra_memory
     }
+
+    /// What the collector is told this cell keeps alive off its heap. Read from GC threads.
+    pub(crate) fn estimated_size(&self) -> usize {
+        self.memory_cost()
+    }
 }
 
-const SSL_CTX_BASE_COST: usize = 50 * 1024;
+/// What a context holds beside its PEM material: about 2 KB with no option, and 4 to 7 KB with a
+/// key, a certificate and CAs (live mimalloc bytes over 1000 contexts). The collector sizes its
+/// next cycle from this number, so it must not overstate the memory.
+const SSL_CTX_BASE_COST: usize = 4 * 1024;
 
 use bun_uws_sys::socket_context::c;
 
