@@ -21,7 +21,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 // THE SOFTWARE.
 
-use crate::matcher::{Dots, Shape};
+use crate::matcher::{Dots, Shape, Token};
 use bun_alloc::AllocError;
 use bun_collections::AutoBitSet;
 use bun_core::Error;
@@ -247,6 +247,12 @@ pub struct GlobWalker<A: Accessor, const SENTINEL: bool> {
     pub(crate) pattern_components: Vec<Component>,
     /// `Shape::of` each component's pattern, so matching an entry doesn't parse the groups again.
     component_shapes: Vec<Shape>,
+    /// A group of the pattern crosses a separator: some components have alternatives.
+    has_alternatives: bool,
+    /// A `.` or `..` component can be active together with other components.
+    has_dots_among_others: bool,
+    /// Set if the last component is a `SyntaxHint::Tail`.
+    tail: Option<Box<Tail>>,
     pub matched_paths: MatchedMap,
 
     pub(crate) dot: bool,
@@ -330,6 +336,8 @@ pub struct Directory<A: Accessor> {
     /// Active component indices. Multiple indices mean one readdir
     /// evaluates all of them instead of revisiting the directory.
     pub(crate) active: ComponentSet,
+    /// How many bytes at the end of the path are below the directory that the tail starts in, if the tail is active.
+    pub(crate) below_tail_len: u32,
 
     pub(crate) iter_closed: bool,
     pub(crate) at_cwd: bool,
@@ -384,6 +392,10 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
             "Iterator init pattern={}",
             bstr::BStr::new(&self.walker.pattern)
         );
+        // Nothing to look for: the cwd is not opened.
+        if self.walker.pattern_components.is_empty() {
+            return Ok(Ok(()));
+        }
         let mut was_absolute = false;
         let root_work_item: WorkItem<A> = 'brk: {
             let is_absolute = if cfg!(unix) {
@@ -396,7 +408,7 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
             if !is_absolute {
                 break 'brk WorkItem::new(
                     self.walker.cwd.clone(),
-                    self.walker.single_set(0),
+                    self.walker.start_set(0),
                     WorkItemKind::Directory,
                 );
             }
@@ -467,7 +479,7 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
 
             WorkItem::new(
                 Box::from(path_without_special_syntax),
-                self.walker.single_set(starting_component_idx),
+                self.walker.start_set(starting_component_idx),
                 WorkItemKind::Directory,
             )
         };
@@ -587,13 +599,14 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
         };
 
         let mut had_dot_dot = false;
-        // Single-index sets (the initial WorkItem) may point to Dot/DotBack
-        // or collapsible `**` runs. Multi-index sets only arise mid-traversal
-        // after `**/X` boundaries and are already past any Dots.
-        let active: ComponentSet = 'set: {
-            if work_item.active.count() == 1 {
+        let mut carried_fd = work_item.fd;
+        let below_tail_len = work_item.below_tail_len;
+        // A set of one component may be a `.`, a `..` or the first `**` of a run. `eval_dir` made the other sets.
+        let mut active = work_item.active;
+        loop {
+            if active.count() == 1 {
                 let single: u32 =
-                    u32::try_from(work_item.active.find_first_set().unwrap()).expect("int cast");
+                    u32::try_from(active.find_first_set().unwrap()).expect("int cast");
                 let norm = match self.walker.skip_special_components(
                     single,
                     &mut dir_path_len,
@@ -601,7 +614,7 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                     &mut had_dot_dot,
                 ) {
                     Err(e) => {
-                        if let Some(fd) = work_item.fd {
+                        if let Some(fd) = carried_fd {
                             self.close_disallowing_cwd(fd);
                         }
                         return Ok(Err(e));
@@ -609,24 +622,54 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                     Ok(i) => i,
                 };
                 if norm == Component::END {
-                    if let Some(fd) = work_item.fd {
+                    if let Some(fd) = carried_fd {
                         self.close_disallowing_cwd(fd);
                     }
                     self.iter_state = IterState::GetNext;
                     return Ok(Ok(()));
                 }
-                break 'set self.walker.single_set(norm);
+                if norm == single {
+                    break;
+                }
+                active = self.walker.start_set(norm);
             }
-            // Multi-index sets are already normalized by eval_dir.
-            work_item.active
-        };
+            if !self.walker.has_dots_among_others {
+                break;
+            }
+            let dir_path = &dir_path_buf[..dir_path_len];
+            let Some(dots) = self.walker.split_off_dots(&mut active, dir_path) else {
+                break;
+            };
+            had_dot_dot |= dots == SyntaxHint::DotBack;
+            let successors = match append_dots(dots, &mut dir_path_len, &mut *dir_path_buf) {
+                Err(e) => Err(e),
+                Ok(()) => Ok(successors(&self.walker.pattern_components, &active)),
+            };
+            match successors {
+                Ok(Some(next)) => active = next,
+                Ok(None) | Err(_) => {
+                    if let Some(fd) = carried_fd {
+                        self.close_disallowing_cwd(fd);
+                    }
+                    if let Err(e) = successors {
+                        return Ok(Err(e));
+                    }
+                    self.iter_state = IterState::GetNext;
+                    return Ok(Ok(()));
+                }
+            }
+        }
+        // The handle is for the directory before a `..`.
+        if had_dot_dot && let Some(fd) = carried_fd.take() {
+            self.close_disallowing_cwd(fd);
+        }
 
         // SAFETY: dir_path_buf[dir_path_len] == 0 written above (or by collapse_dots)
         let dir_path = ZStr::from_buf(&dir_path_buf[..], dir_path_len);
 
         let mut at_cwd = false;
         let fd: A::Handle = 'fd: {
-            if let Some(fd) = work_item.fd {
+            if let Some(fd) = carried_fd {
                 break 'fd fd;
             }
             if ROOT {
@@ -739,6 +782,11 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
             iter: iterator,
             path: dir_path_buf,
             dir_path_len,
+            below_tail_len: if self.walker.tail.is_some() && self.walker.has_tail(&active) {
+                below_tail_len
+            } else {
+                NOT_BELOW_TAIL
+            },
             active,
             iter_closed: false,
             at_cwd,
@@ -758,7 +806,11 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
         match comp.syntax_hint {
             // `*` and `**` match everything; a filter gains nothing and for `**`
             // would incorrectly hide subdirectories we need to recurse into.
-            SyntaxHint::Single | SyntaxHint::Double | SyntaxHint::Dot | SyntaxHint::DotBack => {
+            SyntaxHint::Single
+            | SyntaxHint::Double
+            | SyntaxHint::Dot
+            | SyntaxHint::DotBack
+            | SyntaxHint::Tail => {
                 return None;
             }
             _ => {}
@@ -870,11 +922,17 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                                         self.iter_state = IterState::GetNext;
                                         continue;
                                     }
-                                    walker.single_set(norm)
+                                    if norm == single {
+                                        work_item.active
+                                    } else {
+                                        walker.start_set(norm)
+                                    }
                                 } else {
                                     work_item.active
                                 }
                             }; // &mut walker / scratch_path_buf dropped here
+                            let link_matched = work_item.link_matched;
+                            let below_tail = work_item.below_tail_len;
 
                             // Buffer is read-only from here on; read via &self.walker.
                             let scratch_ptr = self.walker.path_buf.as_ptr();
@@ -892,6 +950,9 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                                     symlink_full_path_len - entry_start,
                                 )
                             };
+                            // SAFETY: the bytes before the entry name, in the same initialized region.
+                            let link_dir: &[u8] =
+                                unsafe { core::slice::from_raw_parts(scratch_ptr, entry_start) };
 
                             self.iter_state = IterState::GetNext;
                             let maybe_dir_fd: Option<A::Handle> =
@@ -906,8 +967,11 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                                                 symlink_full_path_z,
                                             )));
                                         }
-                                        if !self.walker.only_files
-                                            && self.walker.eval_file(&active, entry_name)
+                                        if link_matched
+                                            || (!self.walker.only_files
+                                                && self.walker.eval_file(
+                                                    &active, link_dir, below_tail, entry_name,
+                                                ))
                                         {
                                             match self.walker.prepare_matched_path_symlink(
                                                 symlink_full_path_z.as_bytes(),
@@ -926,7 +990,11 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
 
                             let Some(dir_fd) = maybe_dir_fd else {
                                 // Symlink target is a file
-                                if self.walker.eval_file(&active, entry_name) {
+                                if link_matched
+                                    || self
+                                        .walker
+                                        .eval_file(&active, link_dir, below_tail, entry_name)
+                                {
                                     match self.walker.prepare_matched_path_symlink(
                                         symlink_full_path_z.as_bytes(),
                                     )? {
@@ -938,7 +1006,13 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                             };
 
                             let mut add_dir: bool = false;
-                            let child = self.walker.eval_dir(&active, entry_name, &mut add_dir);
+                            let child = self.walker.eval_dir(
+                                &active,
+                                link_dir,
+                                below_tail,
+                                entry_name,
+                                &mut add_dir,
+                            );
                             let mut followed_link: Option<FollowedLink> = None;
                             let descend = child.count() != 0
                                 && if self.walker.followed_links.is_empty() {
@@ -975,14 +1049,15 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                                         child,
                                         WorkItemKind::Directory,
                                         dir_fd,
-                                    ),
+                                    )
+                                    .below_tail(below_tail, entry_name),
                                     followed_link,
                                 );
                             } else {
                                 self.close_disallowing_cwd(dir_fd);
                             }
 
-                            if add_dir && !self.walker.only_files {
+                            if (add_dir && !self.walker.only_files) || link_matched {
                                 match self
                                     .walker
                                     .prepare_matched_path_symlink(symlink_full_path_z.as_bytes())?
@@ -1039,10 +1114,14 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                     let active = &dir.active;
                     let entry_name = entry.name_slice();
                     let dir_dir_path = dir.dir_path().as_bytes();
+                    let below_tail = dir.below_tail_len;
                     let dir_fd = dir.fd;
                     match entry.kind() {
                         bun_sys::FileKind::File => {
-                            if self.walker.eval_file(active, entry_name) {
+                            if self
+                                .walker
+                                .eval_file(active, dir_dir_path, below_tail, entry_name)
+                            {
                                 match self.walker.prepare_matched_path(entry_name, dir_dir_path)? {
                                     Some(prepared) => return Ok(Ok(Some(prepared))),
                                     None => continue,
@@ -1052,7 +1131,13 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                         }
                         bun_sys::FileKind::Directory => {
                             let mut add_dir: bool = false;
-                            let child = self.walker.eval_dir(active, entry_name, &mut add_dir);
+                            let child = self.walker.eval_dir(
+                                active,
+                                dir_dir_path,
+                                below_tail,
+                                entry_name,
+                                &mut add_dir,
+                            );
                             if child.count() != 0 {
                                 let mut followed_link: Option<FollowedLink> = None;
                                 if self.walker.should_descend_resolved_dir(
@@ -1066,7 +1151,8 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                                             subdir_entry_name,
                                             child,
                                             WorkItemKind::Directory,
-                                        ),
+                                        )
+                                        .below_tail(below_tail, entry_name),
                                         followed_link,
                                     );
                                 }
@@ -1100,6 +1186,8 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                                 self.walker.push_symlink_work_item(
                                     dir_dir_path,
                                     entry_name,
+                                    below_tail,
+                                    active,
                                     follow_active,
                                 )?;
                                 continue;
@@ -1109,7 +1197,10 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                                 continue;
                             }
 
-                            if self.walker.eval_file(active, entry_name) {
+                            if self
+                                .walker
+                                .eval_file(active, dir_dir_path, below_tail, entry_name)
+                            {
                                 match self.walker.prepare_matched_path(entry_name, dir_dir_path)? {
                                     Some(prepared_path) => {
                                         return Ok(Ok(Some(prepared_path)));
@@ -1135,7 +1226,12 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
 
                             match real_kind {
                                 bun_sys::FileKind::File => {
-                                    if self.walker.eval_file(active, entry_name) {
+                                    if self.walker.eval_file(
+                                        active,
+                                        dir_dir_path,
+                                        below_tail,
+                                        entry_name,
+                                    ) {
                                         match self
                                             .walker
                                             .prepare_matched_path(entry_name, dir_dir_path)?
@@ -1151,8 +1247,13 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                                     // `lstatat` never reports a symlinked directory as
                                     // `Directory`, so no followed-link check is needed here.
                                     let mut add_dir: bool = false;
-                                    let child =
-                                        self.walker.eval_dir(active, entry_name, &mut add_dir);
+                                    let child = self.walker.eval_dir(
+                                        active,
+                                        dir_dir_path,
+                                        below_tail,
+                                        entry_name,
+                                        &mut add_dir,
+                                    );
                                     if child.count() != 0 {
                                         let subdir_parts: &[&[u8]] = &[dir_dir_path, entry_name];
                                         let subdir_entry_name = self.walker.join(subdir_parts)?;
@@ -1161,7 +1262,8 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                                                 subdir_entry_name,
                                                 child,
                                                 WorkItemKind::Directory,
-                                            ),
+                                            )
+                                            .below_tail(below_tail, entry_name),
                                             None,
                                         );
                                     }
@@ -1190,10 +1292,17 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                                         self.walker.push_symlink_work_item(
                                             dir_dir_path,
                                             entry_name,
+                                            below_tail,
+                                            active,
                                             follow_active,
                                         )?;
                                     } else if !self.walker.only_files {
-                                        if self.walker.eval_file(active, entry_name) {
+                                        if self.walker.eval_file(
+                                            active,
+                                            dir_dir_path,
+                                            below_tail,
+                                            entry_name,
+                                        ) {
                                             match self
                                                 .walker
                                                 .prepare_matched_path(entry_name, dir_dir_path)?
@@ -1278,7 +1387,11 @@ pub struct WorkItem<A: Accessor> {
     /// Bitmask of active component indices.
     pub(crate) active: ComponentSet,
     pub(crate) kind: WorkItemKind,
+    /// For a symlink: a component that does not follow it matches the link itself.
+    pub(crate) link_matched: bool,
     pub(crate) entry_start: u32,
+    /// `Directory::below_tail_len` for this directory if the tail is active in it. For a symlink: that of its directory.
+    pub(crate) below_tail_len: u32,
     pub(crate) fd: Option<A::Handle>,
     /// `followed_links.len()` when this item was pushed: the length of its
     /// followed-link ancestor chain, restored by truncation when it is popped.
@@ -1300,7 +1413,9 @@ impl<A: Accessor> WorkItem<A> {
             path,
             active,
             kind,
+            link_matched: false,
             entry_start: 0,
+            below_tail_len: 0,
             fd: None,
             followed_links_len: 0,
             followed_link: None,
@@ -1319,13 +1434,31 @@ impl<A: Accessor> WorkItem<A> {
         }
     }
 
-    fn new_symlink(path: Box<[u8]>, active: ComponentSet, entry_start: u32) -> Self {
+    fn new_symlink(
+        path: Box<[u8]>,
+        active: ComponentSet,
+        entry_start: u32,
+        link_matched: bool,
+    ) -> Self {
         Self {
             entry_start,
+            link_matched,
             ..Self::new(path, active, WorkItemKind::Symlink)
         }
     }
+
+    /// For the entry `name` of a directory that has `parent` as its `below_tail_len`.
+    #[inline]
+    fn below_tail(mut self, parent: u32, name: &[u8]) -> Self {
+        if parent != NOT_BELOW_TAIL {
+            self.below_tail_len = parent + u32::from(parent != 0) + as_u32(name.len());
+        }
+        self
+    }
 }
+
+/// `Directory::below_tail_len` of a directory in which the tail is not active.
+const NOT_BELOW_TAIL: u32 = u32::MAX;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Component
@@ -1345,6 +1478,8 @@ pub struct Component {
 
     pub(crate) syntax_hint: SyntaxHint,
     pub(crate) trailing_sep: bool,
+    /// The component at the next index is an alternative: both become active together.
+    pub(crate) alternative_follows: bool,
 }
 
 const _: () = assert!(size_of::<Component>() == 20);
@@ -1358,6 +1493,7 @@ impl Default for Component {
             next: Self::END,
             syntax_hint: SyntaxHint::None,
             trailing_sep: false,
+            alternative_follows: false,
         }
     }
 }
@@ -1391,6 +1527,8 @@ pub enum SyntaxHint {
     Dot,
     /// ../
     DotBack,
+    /// The rest of a pattern that components cannot say. See `Tail`.
+    Tail,
 }
 
 impl SyntaxHint {
@@ -1440,7 +1578,10 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
                 SyntaxHint::Double => log!("  **"),
                 SyntaxHint::Dot => log!("  ."),
                 SyntaxHint::DotBack => log!("  ../"),
-                SyntaxHint::Literal | SyntaxHint::WildcardFilepath | SyntaxHint::None => log!(
+                SyntaxHint::Literal
+                | SyntaxHint::WildcardFilepath
+                | SyntaxHint::None
+                | SyntaxHint::Tail => log!(
                     "  hint={} component_str={}",
                     <&'static str>::from(cmp.syntax_hint),
                     bstr::BStr::new(cmp.pattern_slice(pattern))
@@ -1475,6 +1616,9 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
             end_byte_of_basename_excluding_special_syntax: 0,
             pattern_components: Vec::new(),
             component_shapes: Vec::new(),
+            has_alternatives: false,
+            has_dots_among_others: false,
+            tail: None,
             matched_paths: MatchedMap::default(),
             path_buf: bun_paths::path_buffer_pool::get(),
             workbuf: Vec::new(),
@@ -1484,16 +1628,36 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
             _accessor: core::marker::PhantomData,
         };
 
-        Self::build_pattern_components(
+        let forked = Self::build_pattern_components(
             &mut this.pattern_components,
             &this.pattern,
             &mut this.end_byte_of_basename_excluding_special_syntax,
             &mut this.basename_excluding_special_syntax_component_idx,
         )?;
+        match forked {
+            // The components that a `ForkBuilder` made have their text after the pattern.
+            Some(Forked::Components(text)) => {
+                this.pattern = [&this.pattern[..], &text[..]].concat().into_boxed_slice();
+            }
+            Some(Forked::Tail(plan)) => {
+                let start = this.pattern_components.last().map_or(0, |tail| tail.start);
+                this.tail = Some(Box::new(Tail::new(&plan, start as usize)));
+            }
+            None => {}
+        }
+        let mut has_double = false;
         for (index, component) in this.pattern_components.iter_mut().enumerate() {
             component.index = index as u32;
             this.component_shapes
                 .push(Shape::of(component.pattern_slice(&this.pattern)));
+            this.has_alternatives |= component.alternative_follows;
+            match component.syntax_hint {
+                SyntaxHint::Double => has_double = true,
+                SyntaxHint::Dot | SyntaxHint::DotBack => {
+                    this.has_dots_among_others |= has_double || this.has_alternatives;
+                }
+                _ => {}
+            }
         }
 
         // copy arena after all allocations are successful
@@ -1562,45 +1726,18 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
         let mut component_idx = idx;
         let mut len = *dir_path_len;
         while component_idx != Component::END {
-            match pattern_components[component_idx as usize].syntax_hint {
-                SyntaxHint::Dot => {
-                    if len + 2 >= MAX_PATH_BYTES {
-                        return Err(SysError::from_code(E::ENAMETOOLONG, Syscall::Tag::open)
-                            .with_path(&path_buf[..len]));
-                    }
-                    if len == 0 {
-                        path_buf[len] = b'.';
-                        path_buf[len + 1] = 0;
-                        len += 1;
-                    } else {
-                        path_buf[len] = b'/';
-                        path_buf[len + 1] = b'.';
-                        path_buf[len + 2] = 0;
-                        len += 2;
-                    }
-                    component_idx = pattern_components[component_idx as usize].next;
-                }
-                SyntaxHint::DotBack => {
-                    *encountered_dot_dot = true;
-                    if len + 3 >= MAX_PATH_BYTES {
-                        return Err(SysError::from_code(E::ENAMETOOLONG, Syscall::Tag::open)
-                            .with_path(&path_buf[..len]));
-                    }
-                    if len == 0 {
-                        path_buf[len] = b'.';
-                        path_buf[len + 1] = b'.';
-                        path_buf[len + 2] = 0;
-                        len += 2;
-                    } else {
-                        path_buf[len] = b'/';
-                        path_buf[len + 1] = b'.';
-                        path_buf[len + 2] = b'.';
-                        path_buf[len + 3] = 0;
-                        len += 3;
-                    }
-                    component_idx = pattern_components[component_idx as usize].next;
-                }
-                _ => break,
+            let dots = pattern_components[component_idx as usize].syntax_hint;
+            if !matches!(dots, SyntaxHint::Dot | SyntaxHint::DotBack) {
+                break;
+            }
+            *encountered_dot_dot |= dots == SyntaxHint::DotBack;
+            append_dots(dots, &mut len, path_buf)?;
+            component_idx = pattern_components[component_idx as usize].next;
+            // Alternatives are followed together, which is for the caller to do.
+            if (pattern_components.get(component_idx as usize))
+                .is_some_and(|next| next.alternative_follows)
+            {
+                break;
             }
         }
 
@@ -1618,17 +1755,7 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
         pattern_components: &[Component],
         idx: u32,
     ) -> u32 {
-        let mut component_idx = idx;
-        // Collapse successive double wildcards
-        loop {
-            let next = pattern_components[component_idx as usize].next;
-            if next == Component::END
-                || pattern_components[next as usize].syntax_hint != SyntaxHint::Double
-            {
-                return component_idx;
-            }
-            component_idx = next;
-        }
+        last_of_double_run(pattern_components, idx)
     }
 
     pub(crate) fn skip_special_components(
@@ -1674,6 +1801,9 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
             )?;
             if component_idx == Component::END {
                 return Ok(Component::END);
+            }
+            if pattern_components[component_idx as usize].alternative_follows {
+                return Ok(component_idx);
             }
         }
 
@@ -1781,8 +1911,13 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
 
         // Handle case b)
         if !is_last {
-            return pattern.syntax_hint == SyntaxHint::Double
-                && next_pattern.unwrap().is_last()
+            if pattern.syntax_hint != SyntaxHint::Double {
+                return false;
+            }
+            if next_pattern.unwrap().alternative_follows {
+                return self.match_alternatives_file(pattern.next, entry_name);
+            }
+            return next_pattern.unwrap().is_last()
                 && next_pattern.unwrap().syntax_hint != SyntaxHint::Double
                 && self.match_pattern_impl(next_pattern.unwrap(), entry_name);
         }
@@ -1833,16 +1968,132 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
             .expect("OOM: ComponentSet::init_empty")
     }
 
-    fn single_set(&self, idx: u32) -> ComponentSet {
-        let mut s = self.make_set();
-        s.set(idx as usize);
-        s
+    /// The set that a walk starts with: the component at `idx` and the alternatives to it.
+    fn start_set(&self, idx: u32) -> ComponentSet {
+        let mut set = self.make_set();
+        if self.has_alternatives {
+            activate_alternatives(&self.pattern_components, &mut set, idx);
+        } else {
+            set.set(idx as usize);
+        }
+        set
+    }
+
+    /// Adds the component at `idx` to `set`, and the alternatives to it.
+    #[inline]
+    fn activate(&self, set: &mut ComponentSet, idx: u32) {
+        if !self.has_alternatives {
+            set.set(self.normalize_idx(idx) as usize);
+            return;
+        }
+        activate_alternatives(&self.pattern_components, set, idx);
+    }
+
+    /// Returns true if the component at `idx` is a `**` with no alternative beside it.
+    #[inline]
+    fn is_lone_double(&self, idx: u32) -> bool {
+        let component = &self.pattern_components[idx as usize];
+        component.syntax_hint == SyntaxHint::Double && !component.alternative_follows
+    }
+
+    /// Leaves one kind of component in `active`: names, `.` or `..`. The walk comes back to `dir_path` for each other kind.
+    fn split_off_dots(&mut self, active: &mut ComponentSet, dir_path: &[u8]) -> Option<SyntaxHint> {
+        let (kept, others) = split_dots(&self.pattern_components, active);
+        for set in others.into_iter().flatten() {
+            let item = WorkItem::new(Box::from(dir_path), set, WorkItemKind::Directory);
+            self.push_work_item(item, None);
+        }
+        kept
+    }
+
+    /// Returns true if `set` has the tail. Then it has no other component.
+    #[inline]
+    fn has_tail(&self, set: &ComponentSet) -> bool {
+        set.is_set(self.pattern_components.len() - 1)
+    }
+
+    /// `below_tail_len` says how much of `dir_path` the tail reads.
+    fn eval_tail(
+        &self,
+        tail: &Tail,
+        dir_path: &[u8],
+        below_tail_len: u32,
+        entry_name: &[u8],
+        is_dir: bool,
+    ) -> bool {
+        if (self.is_ignored)(entry_name) {
+            return false;
+        }
+        // The directory of a link ends with a separator.
+        let dir = match dir_path.split_last() {
+            Some((last, before)) if bun_core::path_sep::is_sep_native(*last) => before,
+            _ => dir_path,
+        };
+        debug_assert!(below_tail_len as usize <= dir.len());
+        let below = &dir[dir.len().saturating_sub(below_tail_len as usize)..];
+        let dots = if self.dot { Dots::Match } else { Dots::Hide };
+        tail.matches(below, entry_name, is_dir, dots)
     }
 
     /// Evaluate a directory entry against all active component indices.
     /// Returns the child's active set (union of all recursion targets).
     /// Sets `add` if any index says the directory itself is a match.
-    fn eval_dir(&self, active: &ComponentSet, entry_name: &[u8], add: &mut bool) -> ComponentSet {
+    #[inline]
+    fn eval_dir(
+        &self,
+        active: &ComponentSet,
+        dir_path: &[u8],
+        below_tail_len: u32,
+        entry_name: &[u8],
+        add: &mut bool,
+    ) -> ComponentSet {
+        if let Some(tail) = self.tail.as_deref() {
+            return self.eval_dir_with_tail(
+                tail,
+                active,
+                dir_path,
+                below_tail_len,
+                entry_name,
+                add,
+            );
+        }
+        self.eval_dir_components(active, entry_name, add)
+    }
+
+    /// `eval_dir` for a pattern that has a tail.
+    #[cold]
+    #[inline(never)]
+    fn eval_dir_with_tail(
+        &self,
+        tail: &Tail,
+        active: &ComponentSet,
+        dir_path: &[u8],
+        below_tail_len: u32,
+        entry_name: &[u8],
+        add: &mut bool,
+    ) -> ComponentSet {
+        if !self.has_tail(active) {
+            let child = self.eval_dir_components(active, entry_name, add);
+            // The pattern can end where its tail starts. Then the directory that the tail starts in is a match.
+            *add |= tail.matches_its_directory && self.has_tail(&child);
+            return child;
+        }
+        let mut child = self.make_set();
+        let hidden = !self.dot && Self::starts_with_dot(entry_name);
+        // Every directory below can have a match, but a hidden one only if the pattern can name it.
+        if !(self.is_ignored)(entry_name) && (!hidden || tail.names_dot) {
+            child.set(self.pattern_components.len() - 1);
+        }
+        *add = self.eval_tail(tail, dir_path, below_tail_len, entry_name, true);
+        child
+    }
+
+    fn eval_dir_components(
+        &self,
+        active: &ComponentSet,
+        entry_name: &[u8],
+        add: &mut bool,
+    ) -> ComponentSet {
         let mut child = self.make_set();
         let comps = &self.pattern_components;
         let hidden = !self.dot && Self::starts_with_dot(entry_name);
@@ -1853,23 +2104,28 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
             // `Component::END` is not an index, so the last component has none.
             let next_pattern = comps.get(pattern.next as usize);
             let is_last = pattern.is_last();
+            if pattern.syntax_hint == SyntaxHint::Double
+                && next_pattern.is_some_and(|next| next.alternative_follows)
+            {
+                self.eval_dir_double_before_alternatives(idx, entry_name, hidden, &mut child, add);
+                continue;
+            }
             let mut add_this = false;
             if let Some(bump) =
                 self.match_pattern_dir(pattern, next_pattern, entry_name, is_last, &mut add_this)
             {
                 // `bump`: 0 stays on this component, 1 is its successor, 2 the one after.
-                let target = match bump {
-                    0 => idx,
-                    1 => pattern.next,
-                    _ => next_pattern.unwrap().next,
-                };
-                child.set(self.normalize_idx(target) as usize);
-                // At `**/X` boundaries, keep the outer `**` alive unless
-                // what follows X is itself `**` (whose recursion already covers it)
-                // or the entry is hidden (a `**` must not traverse dotdirs).
-                if bump == 2 && !hidden && comps[target as usize].syntax_hint != SyntaxHint::Double
-                {
-                    child.set(idx as usize);
+                match bump {
+                    0 => child.set(self.normalize_idx(idx) as usize),
+                    1 => self.activate(&mut child, pattern.next),
+                    _ => {
+                        let target = next_pattern.unwrap().next;
+                        self.activate(&mut child, target);
+                        // After `**/X`, the outer `**` stays unless a lone `**` follows X or the entry is hidden.
+                        if !hidden && !self.is_lone_double(target) {
+                            child.set(idx as usize);
+                        }
+                    }
                 }
             }
             if add_this {
@@ -1879,7 +2135,99 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
         child
     }
 
-    fn eval_file(&self, active: &ComponentSet, entry_name: &[u8]) -> bool {
+    /// `eval_dir` for a `**` at `idx` that alternatives follow: it looks at each of them.
+    #[cold]
+    #[inline(never)]
+    fn eval_dir_double_before_alternatives(
+        &self,
+        idx: u32,
+        entry_name: &[u8],
+        hidden: bool,
+        child: &mut ComponentSet,
+        add: &mut bool,
+    ) {
+        if (self.is_ignored)(entry_name) {
+            return;
+        }
+        let comps = &self.pattern_components;
+        let mut alternative = comps[idx as usize].next;
+        loop {
+            let next_pattern = &comps[alternative as usize];
+            // A `**` among the alternatives is active itself.
+            if next_pattern.syntax_hint != SyntaxHint::Double
+                && self.match_pattern_impl(next_pattern, entry_name)
+            {
+                if next_pattern.is_last() {
+                    *add = true;
+                } else {
+                    self.activate(child, next_pattern.next);
+                }
+            }
+            if !next_pattern.alternative_follows {
+                break;
+            }
+            alternative += 1;
+        }
+        // A `**` does not traverse dotdirs.
+        if !hidden {
+            child.set(idx as usize);
+        }
+    }
+
+    /// `match_pattern_file` case b) for a `**` that the alternatives from `first` follow.
+    #[cold]
+    #[inline(never)]
+    fn match_alternatives_file(&self, first: u32, entry_name: &[u8]) -> bool {
+        let comps = &self.pattern_components;
+        let mut alternative = first;
+        loop {
+            let next_pattern = &comps[alternative as usize];
+            if next_pattern.is_last()
+                && !next_pattern.trailing_sep
+                && next_pattern.syntax_hint != SyntaxHint::Double
+                && self.match_pattern_impl(next_pattern, entry_name)
+            {
+                return true;
+            }
+            if !next_pattern.alternative_follows {
+                return false;
+            }
+            alternative += 1;
+        }
+    }
+
+    #[inline]
+    fn eval_file(
+        &self,
+        active: &ComponentSet,
+        dir_path: &[u8],
+        below_tail_len: u32,
+        entry_name: &[u8],
+    ) -> bool {
+        if let Some(tail) = self.tail.as_deref() {
+            return self.eval_file_with_tail(tail, active, dir_path, below_tail_len, entry_name);
+        }
+        self.eval_file_components(active, entry_name)
+    }
+
+    /// `eval_file` for a pattern that has a tail.
+    #[cold]
+    #[inline(never)]
+    fn eval_file_with_tail(
+        &self,
+        tail: &Tail,
+        active: &ComponentSet,
+        dir_path: &[u8],
+        below_tail_len: u32,
+        entry_name: &[u8],
+    ) -> bool {
+        if self.has_tail(active) {
+            return self.eval_tail(tail, dir_path, below_tail_len, entry_name, false);
+        }
+        self.eval_file_components(active, entry_name)
+    }
+
+    fn eval_file_components(&self, active: &ComponentSet, entry_name: &[u8]) -> bool {
         let comps = &self.pattern_components;
         let mut it = active.iterator::<true, true>();
         while let Some(idx) = it.next() {
@@ -1892,7 +2240,38 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
         false
     }
 
+    /// `eval_file` for the components of `active` that are not in `followed`.
+    #[cold]
+    #[inline(never)]
+    fn eval_file_unfollowed(
+        &self,
+        active: &ComponentSet,
+        followed: &ComponentSet,
+        entry_name: &[u8],
+    ) -> bool {
+        let comps = &self.pattern_components;
+        let mut it = active.iterator::<true, true>();
+        while let Some(idx) = it.next() {
+            let pattern = &comps[idx];
+            let next_pattern = comps.get(pattern.next as usize);
+            if !followed.is_set(idx)
+                && self.match_pattern_file(entry_name, pattern.is_last(), pattern, next_pattern)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
     fn eval_impl(&self, active: &ComponentSet, entry_name: &[u8]) -> bool {
+        if self.tail.is_some() && self.has_tail(active) {
+            return !(self.is_ignored)(entry_name);
+        }
+        self.eval_impl_components(active, entry_name)
+    }
+
+    fn eval_impl_components(&self, active: &ComponentSet, entry_name: &[u8]) -> bool {
         let comps = &self.pattern_components;
         let mut it = active.iterator::<true, true>();
         while let Some(idx) = it.next() {
@@ -1902,11 +2281,17 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
             }
             // Mirror match_pattern_dir's `**/X` peek so the SymLink/Unknown
             // pre-filter doesn't drop entries eval_dir would accept.
-            if comp.syntax_hint == SyntaxHint::Double
-                && !comp.is_last()
-                && self.match_pattern_impl(&comps[comp.next as usize], entry_name)
-            {
-                return true;
+            if comp.syntax_hint == SyntaxHint::Double && !comp.is_last() {
+                let mut alternative = comp.next as usize;
+                loop {
+                    if self.match_pattern_impl(&comps[alternative], entry_name) {
+                        return true;
+                    }
+                    if !comps[alternative].alternative_follows {
+                        break;
+                    }
+                    alternative += 1;
+                }
             }
         }
         false
@@ -1922,7 +2307,7 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
             let comp = &self.pattern_components[idx];
             let may_follow = match comp.syntax_hint {
                 SyntaxHint::Literal => true,
-                SyntaxHint::Double => false,
+                SyntaxHint::Double | SyntaxHint::Tail => false,
                 _ => self.follow_matched_symlinks,
             };
             if may_follow && self.match_pattern_impl(comp, entry_name) {
@@ -2000,20 +2385,27 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
         Ok(bun_join::<SENTINEL>(subdir_parts))
     }
 
+    /// `followed` is the part of `active` that goes through the link. `below_tail_len` is that of the link's directory.
     fn push_symlink_work_item(
         &mut self,
         dir_path: &[u8],
         entry_name: &[u8],
-        active: ComponentSet,
+        below_tail_len: u32,
+        active: &ComponentSet,
+        followed: ComponentSet,
     ) -> Result<(), AllocError> {
+        let link_matched = self.has_alternatives
+            && !self.only_files
+            && !self.follow_symlinks
+            && self.eval_file_unfollowed(active, &followed, entry_name);
         let subdir_entry_name = self.join(&[dir_path, entry_name])?;
         let joined = work_item_logical_path(&subdir_entry_name);
         let entry_start: u32 =
             u32::try_from(joined.len() - strings::basename(joined).len()).unwrap();
-        self.push_work_item(
-            WorkItem::new_symlink(subdir_entry_name, active, entry_start),
-            None,
-        );
+        let mut item =
+            WorkItem::new_symlink(subdir_entry_name, followed, entry_start, link_matched);
+        item.below_tail_len = below_tail_len;
+        self.push_work_item(item, None);
         Ok(())
     }
 
@@ -2184,16 +2576,18 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
         Some(component)
     }
 
+    /// Returns what `Forks::build` made, if a group crosses a separator.
     fn build_pattern_components(
         pattern_components: &mut Vec<Component>,
         pattern: &[u8],
         end_byte_of_basename_excluding_special_syntax: &mut u32,
         basename_excluding_special_syntax_component_idx: &mut u32,
-    ) -> Result<(), AllocError> {
+    ) -> Result<Option<Forked>, AllocError> {
         let mut start_byte: u32 = 0;
         let pattern_len: u32 = u32::try_from(pattern.len()).expect("int cast");
 
-        let mut prev_is_backslash = false;
+        let mut brackets = Brackets::default();
+        let mut forks = Forks::Unknown;
         let mut saw_special = false;
         let mut i: u32 = 0;
         let mut width: u32 = 0;
@@ -2201,7 +2595,21 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
             let c = pattern[i as usize];
             width = u32::from(strings::wtf8_byte_sequence_length(c));
 
-            if bun_core::path_sep::is_sep_native(c) {
+            let is_separator = bun_core::path_sep::is_sep_native(c);
+            // A group can cross a separator with a `/` in it or with a `**`.
+            if brackets.may_be_open()
+                && (is_separator || (c == b'*' && pattern.get(i as usize + 1) == Some(&b'*')))
+                && let Some(forked) = forks.build(
+                    pattern,
+                    start_byte,
+                    pattern_components,
+                    Self::make_component,
+                )
+            {
+                return Ok(Some(forked));
+            }
+
+            if is_separator {
                 let mut end_byte = i;
                 // is last char
                 if (i + width) as usize == pattern.len() {
@@ -2221,13 +2629,18 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
                     });
                 }
                 start_byte = i + width;
-            } else if c == b'\\' {
-                if prev_is_backslash {
-                    prev_is_backslash = false;
-                    i += 1;
-                    continue;
+                if forks.starts_at(start_byte)
+                    && let Some(forked) = forks.build(
+                        pattern,
+                        start_byte,
+                        pattern_components,
+                        Self::make_component,
+                    )
+                {
+                    return Ok(Some(forked));
                 }
-                prev_is_backslash = true;
+            } else {
+                brackets.read(pattern, i, c);
             }
             // TODO: Support other escaping glob syntax
             i += 1;
@@ -2257,7 +2670,833 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
             last.next = Component::END;
         }
 
-        Ok(())
+        Ok(None)
+    }
+}
+
+/// Returns the last `**` of the run of them that starts at `idx`. A `**` that has alternatives beside it ends the run.
+fn last_of_double_run(components: &[Component], idx: u32) -> u32 {
+    let mut component_idx = idx;
+    loop {
+        let next = components[component_idx as usize].next;
+        if next == Component::END
+            || components[next as usize].syntax_hint != SyntaxHint::Double
+            || components[next as usize].alternative_follows
+        {
+            return component_idx;
+        }
+        component_idx = next;
+    }
+}
+
+/// Adds the component at `first` to `set`, and the alternatives to it.
+#[cold]
+fn activate_alternatives(components: &[Component], set: &mut ComponentSet, first: u32) {
+    let mut idx = first;
+    loop {
+        let component = &components[idx as usize];
+        if component.syntax_hint == SyntaxHint::Double {
+            activate_double(components, set, idx);
+        } else if set.is_set(idx as usize) {
+            // Alternatives become active together. Only a `**` is also kept active by itself.
+            return;
+        } else {
+            set.set(idx as usize);
+        }
+        if !component.alternative_follows {
+            return;
+        }
+        idx += 1;
+    }
+}
+
+/// A `**` can match no directory, so each `**` among the alternatives after it is active with it.
+fn activate_double(components: &[Component], set: &mut ComponentSet, idx: u32) {
+    let mut pending: Vec<u32> = Vec::new();
+    let mut double = idx;
+    loop {
+        double = last_of_double_run(components, double);
+        if !set.is_set(double as usize) {
+            set.set(double as usize);
+            let mut alternative = components[double as usize].next;
+            while let Some(component) = components.get(alternative as usize) {
+                if component.syntax_hint == SyntaxHint::Double {
+                    pending.push(alternative);
+                }
+                if !component.alternative_follows {
+                    break;
+                }
+                alternative += 1;
+            }
+        }
+        match pending.pop() {
+            Some(next) => double = next,
+            None => return,
+        }
+    }
+}
+
+/// What the components of `active` lead to, if anything.
+#[cold]
+fn successors(components: &[Component], active: &ComponentSet) -> Option<ComponentSet> {
+    let mut next: Option<ComponentSet> = None;
+    let mut it = active.iterator::<true, true>();
+    while let Some(idx) = it.next() {
+        if !components[idx].is_last() {
+            let set = next.get_or_insert_with(|| {
+                ComponentSet::init_empty(components.len()).expect("OOM: ComponentSet::init_empty")
+            });
+            activate_alternatives(components, set, components[idx].next);
+        }
+    }
+    next
+}
+
+/// Leaves one kind of component in `active`: names, `.` or `..`. Returns `Dot` or `DotBack` if that is the kind, and the rest.
+#[cold]
+fn split_dots(
+    components: &[Component],
+    active: &mut ComponentSet,
+) -> (Option<SyntaxHint>, [Option<ComponentSet>; 2]) {
+    const KINDS: [SyntaxHint; 3] = [SyntaxHint::None, SyntaxHint::Dot, SyntaxHint::DotBack];
+    let kind_of = |component: &Component| match component.syntax_hint {
+        SyntaxHint::Dot => 1,
+        SyntaxHint::DotBack => 2,
+        _ => 0,
+    };
+    let mut counts = [0usize; 3];
+    let mut it = active.iterator::<true, true>();
+    while let Some(idx) = it.next() {
+        counts[kind_of(&components[idx])] += 1;
+    }
+    let mut others = [None, None];
+    let Some(kept) = counts.iter().position(|count| *count != 0) else {
+        return (None, others);
+    };
+    for kind in kept + 1..KINDS.len() {
+        if counts[kind] == 0 {
+            continue;
+        }
+        let mut set =
+            ComponentSet::init_empty(components.len()).expect("OOM: ComponentSet::init_empty");
+        let mut it = active.iterator::<true, true>();
+        while let Some(idx) = it.next() {
+            if kind_of(&components[idx]) == kind {
+                set.set(idx);
+            }
+        }
+        let mut it = set.iterator::<true, true>();
+        while let Some(idx) = it.next() {
+            active.unset(idx);
+        }
+        others[kind - 1] = Some(set);
+    }
+    ((kept != 0).then_some(KINDS[kept]), others)
+}
+
+/// Appends `.` or `..` to the path in `path_buf`.
+fn append_dots(dots: SyntaxHint, dir_path_len: &mut usize, path_buf: &mut PathBuffer) -> Maybe<()> {
+    let name: &[u8] = if dots == SyntaxHint::Dot { b"." } else { b".." };
+    let mut len = *dir_path_len;
+    if len + 1 + name.len() >= MAX_PATH_BYTES {
+        return Err(
+            SysError::from_code(E::ENAMETOOLONG, Syscall::Tag::open).with_path(&path_buf[..len])
+        );
+    }
+    if len != 0 {
+        path_buf[len] = b'/';
+        len += 1;
+    }
+    path_buf[len..len + name.len()].copy_from_slice(name);
+    len += name.len();
+    path_buf[len] = 0;
+    *dir_path_len = len;
+    Ok(())
+}
+
+/// What `{`, `(`, `[` and `\` have opened before a byte of a pattern. It does not read the groups: see `ForkPlan`.
+#[derive(Default)]
+struct Brackets {
+    /// One bit for each open bracket, the innermost lowest: 1 for `(`.
+    kinds: u64,
+    depth: u32,
+    /// The bytes before this index are in a class or escaped.
+    skip_until: u32,
+    /// A closer did not fit its opener, or `kinds` is full. From then on, every byte may be in a group.
+    is_unsure: bool,
+}
+
+impl Brackets {
+    #[inline(always)]
+    fn may_be_open(&self) -> bool {
+        self.depth != 0 || self.is_unsure
+    }
+
+    #[inline(always)]
+    fn read(&mut self, pattern: &[u8], at: u32, c: u8) {
+        if at < self.skip_until {
+            return;
+        }
+        match c {
+            b'\\' => self.skip_until = at + 2,
+            b'[' => {
+                if let Some(end) = crate::matcher::class_end(pattern, at as usize) {
+                    self.skip_until = u32::try_from(end).expect("int cast");
+                }
+            }
+            b'{' | b'(' => {
+                self.is_unsure |= self.depth >= u64::BITS;
+                self.kinds = (self.kinds << 1) | u64::from(c == b'(');
+                self.depth += 1;
+            }
+            b'}' | b')' if self.depth != 0 => {
+                if self.kinds & 1 == u64::from(c == b')') {
+                    self.kinds >>= 1;
+                    self.depth -= 1;
+                } else {
+                    self.is_unsure = true;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Where the components of a pattern fork: at the first group that crosses a separator, if there is one.
+enum Forks {
+    Unknown,
+    Nowhere,
+    At(Box<ForkPlan>),
+}
+
+impl Forks {
+    #[inline(always)]
+    fn starts_at(&self, start_byte: u32) -> bool {
+        matches!(self, Forks::At(plan) if plan.from == start_byte)
+    }
+
+    /// Builds the components from `start_byte` on, if the fork is there.
+    #[cold]
+    fn build(
+        &mut self,
+        pattern: &[u8],
+        start_byte: u32,
+        components: &mut Vec<Component>,
+        make_component: MakeComponent,
+    ) -> Option<Forked> {
+        if let Forks::Unknown = self {
+            *self = match ForkPlan::of(pattern) {
+                Some(plan) => Forks::At(Box::new(plan)),
+                None => Forks::Nowhere,
+            };
+        }
+        let Forks::At(plan) = self else {
+            return None;
+        };
+        if plan.from != start_byte {
+            return None;
+        }
+        if let Some(text) = ForkBuilder::new(plan, make_component).build(components) {
+            return Some(Forked::Components(text));
+        }
+        let Forks::At(plan) = core::mem::replace(self, Forks::Nowhere) else {
+            return None;
+        };
+        // The tail starts at the first `**`, which reads every directory below it anyway. Then no other component is active with the tail.
+        let mut start = start_byte;
+        let first_double = (components.iter()).position(|it| it.syntax_hint == SyntaxHint::Double);
+        if let Some(first_double) = first_double {
+            start = components[first_double].start;
+            components.truncate(first_double);
+        }
+        components.push(Component {
+            start,
+            len: as_u32(plan.pattern.len()) - start,
+            syntax_hint: SyntaxHint::Tail,
+            ..Default::default()
+        });
+        Some(Forked::Tail(plan))
+    }
+}
+
+/// What `Forks::build` made of the rest of a pattern.
+enum Forked {
+    /// Components. This is their text.
+    Components(Vec<u8>),
+    /// One `SyntaxHint::Tail` component.
+    Tail(Box<ForkPlan>),
+}
+
+/// What a pattern says from where components cannot say it, for example from a group that repeats across separators.
+struct Tail {
+    /// The pattern from the path segment that the tail starts with, with `/` for every separator.
+    pattern: Box<[u8]>,
+    shape: Shape,
+    /// The pattern may name a segment that starts with `.`, so hidden directories are read too.
+    names_dot: bool,
+    /// The pattern can end with a separator, so a directory can match with one after its name.
+    ends_with_separator: bool,
+    /// The pattern can end with the separator before the tail, so the directory that the tail starts in is a match.
+    matches_its_directory: bool,
+}
+
+impl Tail {
+    /// The tail of the pattern of `plan` from the index `start`, which is where a path segment starts.
+    fn new(plan: &ForkPlan, start: usize) -> Tail {
+        let mut pattern = Vec::new();
+        push_without_negation(&mut pattern, &plan.pattern[start..]);
+        let shape = Shape::of(&pattern);
+        let matches_empty_path =
+            crate::matcher::match_prepared::<{ cfg!(windows) }>(&pattern, &shape, b"", Dots::Match)
+                .matches();
+        // The whole pattern says if a separator can end it: the tail can leave the end to the separator before it.
+        let ends_with_separator =
+            ends_with_separator(&plan.pattern, 0..plan.pattern.len(), &plan.shape, 0);
+        Tail {
+            names_dot: Tail::names_dot(&pattern),
+            ends_with_separator,
+            matches_its_directory: ends_with_separator && matches_empty_path,
+            pattern: pattern.into_boxed_slice(),
+            shape,
+        }
+    }
+
+    fn names_dot(pattern: &[u8]) -> bool {
+        let mut from = 0;
+        while let Some(dot) = strings::index_of_char_pos(pattern, b'.', from) {
+            if dot == 0 || matches!(pattern[dot - 1], b'/' | b'{' | b',' | b'(' | b'|' | b'\\') {
+                return true;
+            }
+            from = dot + 1;
+        }
+        false
+    }
+
+    /// Returns true if the tail matches the entry `name` of `dir`, a path from the directory that the tail starts in.
+    fn matches(&self, dir: &[u8], name: &[u8], is_dir: bool, dots: Dots) -> bool {
+        let mut path: Vec<u8> = Vec::with_capacity(dir.len() + name.len() + 2);
+        if !dir.is_empty() {
+            path.extend_from_slice(dir);
+            path.push(b'/');
+        }
+        path.extend_from_slice(name);
+        let matches = |path: &[u8]| {
+            crate::matcher::match_prepared::<{ cfg!(windows) }>(
+                &self.pattern,
+                &self.shape,
+                path,
+                dots,
+            )
+            .matches()
+        };
+        if matches(&path) {
+            return true;
+        }
+        // A directory also matches with a separator after it.
+        path.push(b'/');
+        is_dir && self.ends_with_separator && matches(&path)
+    }
+}
+
+/// Appends `text`, a part of a pattern. Only a `!` that starts a whole pattern negates, but the matcher reads a part as one.
+fn push_without_negation(out: &mut Vec<u8>, text: &[u8]) {
+    let bangs = crate::matcher::negations(text);
+    for _ in 0..bangs {
+        out.extend_from_slice(b"\\!");
+    }
+    out.extend_from_slice(&text[bangs..]);
+}
+
+/// Returns true if what `part` of `pattern` matches can end with a separator. It gives up on groups that are nested deep.
+fn ends_with_separator(
+    pattern: &[u8],
+    part: core::ops::Range<usize>,
+    shape: &Shape,
+    depth: u32,
+) -> bool {
+    // The last token of `part`, and the one before it if the last one can match nothing.
+    let mut tokens: Vec<(Token, usize)> = Vec::new();
+    let mut at = part.start;
+    while at < part.end {
+        let (token, end) = crate::matcher::token_at(pattern, at, shape);
+        tokens.push((token, at));
+        at = end;
+    }
+    for &(token, at) in tokens.iter().rev() {
+        let Token::Group { first } = token else {
+            return token == Token::Literal && pattern[at] == b'/';
+        };
+        let kind = GroupKind::at(pattern, at);
+        if depth >= 64 || kind == GroupKind::Not || shape.is_sequence_at(first) {
+            return false;
+        }
+        let mut alternatives = shape.alternatives_at(first);
+        if alternatives.any(|it| ends_with_separator(pattern, it, shape, depth + 1)) {
+            return true;
+        }
+        // A group that can match nothing leaves the end to the token before it.
+        let can_be_empty = kind == GroupKind::Optional
+            || pattern[at] == b'*'
+            || shape.alternatives_at(first).any(|it| it.is_empty());
+        if !can_be_empty {
+            return false;
+        }
+    }
+    false
+}
+
+type MakeComponent = fn(&[u8], u32, u32) -> Option<Component>;
+
+/// The kinds of group that `token_at` finds.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum GroupKind {
+    /// `{a,b}` and `@(a|b)`
+    OneOf,
+    /// `?(a|b)`
+    Optional,
+    /// `+(a|b)` and `*(a|b)`
+    Repeated,
+    /// `!(a|b)`, which matches within one path segment.
+    Not,
+}
+
+impl GroupKind {
+    fn at(pattern: &[u8], at: usize) -> GroupKind {
+        match pattern[at] {
+            b'?' => GroupKind::Optional,
+            b'+' | b'*' => GroupKind::Repeated,
+            b'!' => GroupKind::Not,
+            _ => GroupKind::OneOf,
+        }
+    }
+}
+
+/// A pattern with a group that crosses a separator, read for `ForkBuilder`.
+struct ForkPlan {
+    /// The pattern. On Windows, every `\` in it is a `/`, as it is a separator there and not an escape.
+    pattern: Box<[u8]>,
+    shape: Shape,
+    /// Index where the path segment starts that has the first such group.
+    from: u32,
+}
+
+impl ForkPlan {
+    fn of(written: &[u8]) -> Option<ForkPlan> {
+        let mut pattern: Box<[u8]> = Box::from(written);
+        if cfg!(windows) {
+            for byte in pattern.iter_mut().filter(|byte| **byte == b'\\') {
+                *byte = b'/';
+            }
+        }
+        // A leading `!` negates the whole pattern, which no set of components says. The offsets are `u32`.
+        if crate::matcher::negations(&pattern) != 0 || pattern.len() >= 1 << 30 {
+            return None;
+        }
+        let shape = Shape::of(&pattern);
+        let mut at = 0;
+        while at < pattern.len() {
+            let (token, end) = crate::matcher::token_at(&pattern, at, &shape);
+            if let Token::Group { first } = token
+                && crosses_separator(&pattern, first..end - 1, &shape)
+            {
+                // The segment starts where the splitter last cut, which is at a byte.
+                let from = strings::last_index_of_char(&pattern[..at], b'/').map_or(0, |it| it + 1);
+                return Some(ForkPlan {
+                    from: u32::try_from(from).expect("int cast"),
+                    pattern,
+                    shape,
+                });
+            }
+            at = end;
+        }
+        None
+    }
+}
+
+/// Returns true if `part` of `pattern`, the inside of a group, has a separator or a `**` at any depth.
+fn crosses_separator(pattern: &[u8], part: core::ops::Range<usize>, shape: &Shape) -> bool {
+    let mut at = part.start;
+    while at < part.end {
+        let (token, end) = crate::matcher::token_at(pattern, at, shape);
+        match token {
+            Token::Literal if pattern[at] == b'/' => return true,
+            Token::Globstar => return true,
+            // Go into it: its closer and the separators of its alternatives are literals here.
+            Token::Group { first } => at = first,
+            _ => at = end,
+        }
+    }
+    false
+}
+
+/// A choice that a [`Way`] is inside of: one alternative of a group.
+#[derive(Copy, Clone)]
+struct Chosen {
+    /// Index where the alternative ends, and the index after its group.
+    end: u32,
+    after_group: u32,
+    /// Index in `ForkBuilder::chosen` of the choice around this one.
+    outer: u32,
+}
+
+/// One way through the groups of a pattern, up to the end of a path segment.
+struct Way {
+    cursor: u32,
+    /// The text of the segment so far.
+    text: Vec<u8>,
+    /// Index in `ForkBuilder::chosen` of the innermost choice that `cursor` is inside of.
+    chosen: u32,
+}
+
+/// A component before it is known where it leads. Its text is in `ForkBuilder::text`, followed by a separator.
+struct Node {
+    start: u32,
+    len: u32,
+    /// The block after it, `NONE` if the pattern ends with it.
+    next: u32,
+}
+
+/// The components that can match the path segment that starts at one index of the pattern.
+struct Block {
+    at: u32,
+    chosen: u32,
+    nodes: Vec<Node>,
+    /// The pattern can end here, after a separator.
+    ends_pattern: bool,
+    /// Some node of it leads to the end of the pattern, so it gets components.
+    has_components: bool,
+    /// Index of its first component in the component vector, once it is there.
+    placed: u32,
+}
+
+/// Makes the components for a pattern in which a group crosses a separator. The alternatives share what follows the group.
+struct ForkBuilder<'p> {
+    pattern: &'p [u8],
+    shape: &'p Shape,
+    from: u32,
+    make_component: MakeComponent,
+    /// The text of the components.
+    text: Vec<u8>,
+    blocks: Vec<Block>,
+    /// The block that starts at each index of the pattern, `NONE` if none does yet.
+    block_at: Vec<u32>,
+    chosen: Vec<Chosen>,
+    /// For each index of the pattern, the block whose scan was last there with no text. One way from there is enough.
+    scanned_at: Vec<u32>,
+    /// Bytes read and written so far. The build gives up at a multiple of the pattern's length.
+    cost: usize,
+}
+
+const NONE: u32 = u32::MAX;
+
+/// For an index of the pattern, of the text or of a vector: `ForkPlan::of` and the budget keep them small.
+fn as_u32(index: usize) -> u32 {
+    u32::try_from(index).expect("int cast")
+}
+
+impl<'p> ForkBuilder<'p> {
+    fn new(plan: &'p ForkPlan, make_component: MakeComponent) -> ForkBuilder<'p> {
+        ForkBuilder {
+            pattern: &plan.pattern,
+            shape: &plan.shape,
+            from: plan.from,
+            make_component,
+            text: Vec::new(),
+            blocks: Vec::new(),
+            block_at: vec![NONE; plan.pattern.len() + 1],
+            chosen: Vec::new(),
+            scanned_at: vec![NONE; plan.pattern.len() + 1],
+            cost: 0,
+        }
+    }
+
+    /// Appends the components to `components` and returns their text, or `None` if the pattern is not for components.
+    fn build(mut self, components: &mut Vec<Component>) -> Option<Vec<u8>> {
+        let budget = (self.pattern.len() * 64 + (1 << 16)).min(1 << 30);
+        let root = self.block_for(self.from, NONE);
+        // Scanning a block adds the blocks that its components lead to.
+        let mut scanned = 0;
+        while scanned < self.blocks.len() {
+            if !self.scan(as_u32(scanned)) || self.cost > budget {
+                return None;
+            }
+            scanned += 1;
+        }
+        // A block leads only to blocks further into the pattern, so those are known first.
+        for at in (0..self.block_at.len()).rev() {
+            let block = self.block_at[at];
+            if block != NONE {
+                let nodes = &self.blocks[block as usize].nodes;
+                let has_components = nodes.iter().any(|node| self.leads_somewhere(node));
+                self.blocks[block as usize].has_components = has_components;
+            }
+        }
+        let (has_components, ends_pattern) = {
+            let root = &self.blocks[root as usize];
+            (root.has_components, root.ends_pattern)
+        };
+        if ends_pattern && let Some(before) = components.last().copied() {
+            // A walk of an absolute pattern starts after its literal components, so it would not see the new one.
+            if bun_paths::is_absolute(self.pattern) {
+                return None;
+            }
+            // The component before the fork can end the pattern too: with the separator after it, as an alternative.
+            let end = before.start + before.len + 1;
+            let ending = (self.make_component)(&self.pattern[..end as usize], before.start, end)?;
+            let index = components.len();
+            if has_components {
+                components[index - 1].alternative_follows = true;
+                components[index - 1].next = as_u32(index + 1);
+                components.push(ending);
+            } else {
+                components[index - 1] = ending;
+            }
+        } else if !has_components {
+            components.clear();
+        }
+        if has_components {
+            self.place(root, components);
+        }
+        Some(self.text)
+    }
+
+    /// Moves over the ends of alternatives and over separators: the index where the next segment starts.
+    fn next_segment(&self, mut at: u32, mut chosen: u32) -> (u32, u32) {
+        loop {
+            if chosen != NONE && at == self.chosen[chosen as usize].end {
+                at = self.chosen[chosen as usize].after_group;
+                chosen = self.chosen[chosen as usize].outer;
+            } else if self.pattern.get(at as usize) == Some(&b'/') {
+                at += 1;
+            } else {
+                return (at, chosen);
+            }
+        }
+    }
+
+    /// The block for the segment that starts at `at`, or after the separators and ends of alternatives there.
+    fn block_for(&mut self, at: u32, chosen: u32) -> u32 {
+        let (at, chosen) = self.next_segment(at, chosen);
+        if self.block_at[at as usize] == NONE {
+            self.block_at[at as usize] = as_u32(self.blocks.len());
+            self.blocks.push(Block {
+                at,
+                chosen,
+                nodes: Vec::new(),
+                ends_pattern: false,
+                has_components: false,
+                placed: NONE,
+            });
+        }
+        self.block_at[at as usize]
+    }
+
+    /// Returns true if a separator or the end of the pattern follows `at`, so that a segment ends there.
+    fn ends_segment(&self, mut at: u32, mut chosen: u32) -> bool {
+        while chosen != NONE && at == self.chosen[chosen as usize].end {
+            at = self.chosen[chosen as usize].after_group;
+            chosen = self.chosen[chosen as usize].outer;
+        }
+        matches!(self.pattern.get(at as usize), None | Some(b'/'))
+    }
+
+    /// Finds the first component on every way from `block`. Returns false if the pattern is not for components.
+    fn scan(&mut self, block: u32) -> bool {
+        let pattern = self.pattern;
+        let is_first_segment = self.from == 0 && self.blocks[block as usize].at == 0;
+        let mut ways = vec![Way {
+            cursor: self.blocks[block as usize].at,
+            text: Vec::new(),
+            chosen: self.blocks[block as usize].chosen,
+        }];
+        'ways: while let Some(mut way) = ways.pop() {
+            loop {
+                // At the end of an alternative the pattern goes on after its group.
+                while way.chosen != NONE && way.cursor == self.chosen[way.chosen as usize].end {
+                    way.cursor = self.chosen[way.chosen as usize].after_group;
+                    way.chosen = self.chosen[way.chosen as usize].outer;
+                }
+                if way.text.is_empty() {
+                    if self.scanned_at[way.cursor as usize] == block {
+                        continue 'ways;
+                    }
+                    self.scanned_at[way.cursor as usize] = block;
+                }
+                let Some(&c) = pattern.get(way.cursor as usize) else {
+                    if way.text.is_empty() {
+                        self.blocks[block as usize].ends_pattern = true;
+                    } else {
+                        let node = self.node(&way.text, NONE);
+                        self.blocks[block as usize].nodes.push(node);
+                    }
+                    continue 'ways;
+                };
+                if c == b'/' {
+                    if !way.text.is_empty() {
+                        let next = self.block_for(way.cursor + 1, way.chosen);
+                        let node = self.node(&way.text, next);
+                        self.blocks[block as usize].nodes.push(node);
+                        continue 'ways;
+                    }
+                    // An empty first segment is the root directory, which is not below the cwd.
+                    if is_first_segment {
+                        continue 'ways;
+                    }
+                    way.cursor += 1;
+                    continue;
+                }
+
+                let at = way.cursor as usize;
+                let (token, end) = crate::matcher::token_at(pattern, at, self.shape);
+                self.cost += end - at;
+                let Token::Group { first } = token else {
+                    way.text.extend_from_slice(&pattern[at..end]);
+                    way.cursor = as_u32(end);
+                    continue;
+                };
+                let kind = GroupKind::at(pattern, at);
+                let shape = self.shape;
+                self.cost += 2 * (end - at);
+                if kind == GroupKind::Not
+                    || shape.is_sequence_at(first)
+                    || !crosses_separator(pattern, first..end - 1, shape)
+                {
+                    // It matches within one segment: the matcher reads it.
+                    way.text.extend_from_slice(&pattern[at..end]);
+                    way.cursor = as_u32(end);
+                    continue;
+                }
+                if kind == GroupKind::Repeated {
+                    return false;
+                }
+
+                let alternatives: Vec<(core::ops::Range<usize>, bool)> = (shape
+                    .alternatives_at(first))
+                .map(|part| (part.clone(), crosses_separator(pattern, part, shape)))
+                .collect();
+                let within_segment = alternatives.iter().filter(|it| !it.1).count();
+                // In a group that is a whole segment, `.`, `..`, `**` and a plain name each get their own rules.
+                let is_whole_segment =
+                    way.text.is_empty() && self.ends_segment(as_u32(end), way.chosen);
+                let splits_all = is_whole_segment || within_segment == 1;
+                let mut kept: Vec<u8> = Vec::new();
+                for (part, crosses) in alternatives {
+                    if splits_all || crosses {
+                        self.cost += way.text.len() + 1;
+                        self.chosen.push(Chosen {
+                            end: as_u32(part.end),
+                            after_group: as_u32(end),
+                            outer: way.chosen,
+                        });
+                        ways.push(Way {
+                            cursor: as_u32(part.start),
+                            text: way.text.clone(),
+                            chosen: as_u32(self.chosen.len() - 1),
+                        });
+                    } else {
+                        kept.extend_from_slice(match (kept.is_empty(), pattern[at]) {
+                            (true, b'{') => b"{",
+                            (true, _) => b"@(",
+                            (false, b'{') => b",",
+                            (false, _) => b"|",
+                        });
+                        kept.extend_from_slice(&pattern[part]);
+                    }
+                }
+                if kind == GroupKind::Optional {
+                    self.cost += way.text.len() + 1;
+                    ways.push(Way {
+                        cursor: as_u32(end),
+                        text: way.text.clone(),
+                        chosen: way.chosen,
+                    });
+                }
+                if kept.is_empty() {
+                    continue 'ways;
+                }
+                kept.push(if pattern[at] == b'{' { b'}' } else { b')' });
+                way.text.extend_from_slice(&kept);
+                way.cursor = as_u32(end);
+            }
+        }
+        true
+    }
+
+    fn node(&mut self, text: &[u8], next: u32) -> Node {
+        let start = self.text.len();
+        push_without_negation(&mut self.text, text);
+        let len = self.text.len() - start;
+        self.text.push(b'/');
+        self.cost += len + 1;
+        Node {
+            start: as_u32(start),
+            len: as_u32(len),
+            next,
+        }
+    }
+
+    /// Returns true if the pattern can end with `node` or after it.
+    fn leads_somewhere(&self, node: &Node) -> bool {
+        (self.blocks.get(node.next as usize))
+            .is_none_or(|next| next.has_components || next.ends_pattern)
+    }
+
+    fn component(&self, node: &Node, trailing_separator: bool) -> Component {
+        let end = node.start + node.len + u32::from(trailing_separator);
+        // `make_component` reads on to the end of its buffer for the `*.ext` fast path.
+        let component = (self.make_component)(&self.text[..end as usize], node.start, end)
+            .expect("a node has text");
+        Component {
+            start: component.start + as_u32(self.pattern.len()),
+            ..component
+        }
+    }
+
+    /// Appends `root` and the blocks that it leads to, each as adjacent components, and links them.
+    fn place(&mut self, root: u32, components: &mut Vec<Component>) {
+        // The index of a component, and the block that it leads to.
+        let mut links: Vec<(u32, u32)> = Vec::new();
+        self.place_block(root, components, &mut links);
+        let mut linked = 0;
+        while linked < links.len() {
+            let (component, block) = links[linked];
+            linked += 1;
+            components[component as usize].next = self.place_block(block, components, &mut links);
+        }
+    }
+
+    fn place_block(
+        &mut self,
+        block: u32,
+        components: &mut Vec<Component>,
+        links: &mut Vec<(u32, u32)>,
+    ) -> u32 {
+        if self.blocks[block as usize].placed != NONE {
+            return self.blocks[block as usize].placed;
+        }
+        let first = as_u32(components.len());
+        let nodes = core::mem::take(&mut self.blocks[block as usize].nodes);
+        for node in &nodes {
+            let Some(next) = self.blocks.get(node.next as usize) else {
+                components.push(self.component(node, false));
+                continue;
+            };
+            // One component goes on to the next block. One more ends the pattern, if a separator can.
+            let (has_components, ends_pattern) = (next.has_components, next.ends_pattern);
+            if has_components {
+                links.push((as_u32(components.len()), node.next));
+                components.push(self.component(node, false));
+            }
+            if ends_pattern {
+                components.push(self.component(node, true));
+            }
+        }
+        let count = components.len() - first as usize;
+        for component in &mut components[first as usize..][..count.saturating_sub(1)] {
+            component.alternative_follows = true;
+        }
+        self.blocks[block as usize].placed = first;
+        first
     }
 }
 
