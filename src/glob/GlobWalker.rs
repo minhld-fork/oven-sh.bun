@@ -410,6 +410,7 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
             };
 
             if !is_absolute {
+                // Each directory that absolute alternatives start in is a walk of its own, after the one of the cwd.
                 for index in 0..self.walker.absolute_roots.len() {
                     let root = &self.walker.absolute_roots[index];
                     let mut active = self.walker.make_set();
@@ -3403,12 +3404,15 @@ impl<'p> ForkBuilder<'p> {
         };
         if ends_pattern && let Some(before) = components.last().copied() {
             // A walk of an absolute pattern starts after its literal components, so it would not see the new one.
+            if bun_paths::is_absolute(self.pattern) {
+                return Err(self.gave_up(root, scanned));
+            }
+            // The component before the fork can end the pattern too: with the separator after it, as an alternative.
             let end = before.start + before.len + 1;
             let ending = (self.make_component)(&self.pattern[..end as usize], before.start, end);
-            let (false, Some(ending)) = (bun_paths::is_absolute(self.pattern), ending) else {
+            let Some(ending) = ending else {
                 return Err(self.gave_up(root, scanned));
             };
-            // The component before the fork can end the pattern too: with the separator after it, as an alternative.
             let index = components.len();
             if has_components {
                 components[index - 1].alternative_follows = true;
