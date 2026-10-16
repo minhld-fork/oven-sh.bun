@@ -1570,7 +1570,8 @@ describe("a group that crosses a path separator", () => {
 
   // As in a shell: `{/a,b}/x` is `/a/x` and `b/x`. The absolute one is not below the cwd, so it is a walk of its own.
   test("an alternative that is an absolute path", () => {
-    using dir = tree("glob-scan-group-absolute", ["one/a/x.js", "two/b/y.js", "cwd/rel/z.js", "top.js"]);
+    const files = ["one/a/x.js", "two/b/y.js", "two/b/y/z1", "two/b/y/y/z2", "cwd/rel/z.js", "top.js"];
+    using dir = tree("glob-scan-group-absolute", files);
     const root = String(dir).replaceAll("\\", "/");
     const cwd = path.join(String(dir), "cwd");
     const [x, y] = [`${root}/one/a/x.js`, `${root}/two/b/y.js`];
@@ -1584,6 +1585,10 @@ describe("a group that crosses a path separator", () => {
     expect(scan(`{${root}/one,rel}`, cwd, { onlyFiles: false })).toEqual([`${root}/one`, "rel"]);
     // Two alternatives that start in one directory read it once.
     expect(scan(`{${root}/one/a/*.js,${root}/one/a/x.*}`, cwd)).toEqual([x]);
+    // A group that repeats is matched below the directory of its alternative.
+    const repeated = [`${root}/two/b/y/y/z2`, `${root}/two/b/y/z1`];
+    expect(scan(`{${root}/two/b,rel}/+(y/)z*`, cwd)).toEqual(repeated);
+    expect(scan(`{${root}/two/b/+(y/)z*,rel/*.js}`, cwd)).toEqual([...repeated, "rel/z.js"]);
   });
 
   test("an absolute alternative whose directory is not there matches nothing", () => {
