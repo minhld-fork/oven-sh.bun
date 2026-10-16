@@ -251,8 +251,8 @@ pub struct GlobWalker<A: Accessor, const SENTINEL: bool> {
     has_alternatives: bool,
     /// A `.` or `..` component can be active together with other components.
     has_dots_among_others: bool,
-    /// Set if the last component is a `SyntaxHint::Tail`.
-    tail: Option<Box<Tail>>,
+    /// One for each `SyntaxHint::Tail` component. Those are the last components.
+    tails: Vec<Tail>,
     /// The absolute alternatives of a group that starts the pattern, as in `{/a/*,b/*}`. Each is a walk from its own directory.
     absolute_roots: Vec<AbsoluteRoot>,
     /// False if every alternative of a group that starts the pattern is absolute. Then nothing is below the cwd.
@@ -813,7 +813,7 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
             iter: iterator,
             path: dir_path_buf,
             dir_path_len,
-            below_tail_len: if self.walker.tail.is_some() && self.walker.has_tail(&active) {
+            below_tail_len: if self.walker.tail_of(&active).is_some() {
                 below_tail_len
             } else {
                 NOT_BELOW_TAIL
@@ -1659,7 +1659,7 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
             component_shapes: Vec::new(),
             has_alternatives: false,
             has_dots_among_others: false,
-            tail: None,
+            tails: Vec::new(),
             absolute_roots: Vec::new(),
             has_relative_root: true,
             matched_paths: MatchedMap::default(),
@@ -1686,19 +1686,28 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
                 this.has_relative_root = built.has_relative_root;
                 for (drive, first) in &built.absolute {
                     let (path, first) = this.absolute_root(drive, *first);
-                    // Alternatives that start in one directory are one walk of it.
-                    match (this.absolute_roots.iter_mut()).find(|root| *root.path == *path) {
-                        Some(root) => root.first.push(first),
-                        None => this.absolute_roots.push(AbsoluteRoot {
-                            path: path.into_boxed_slice(),
-                            first: vec![first],
-                        }),
-                    }
+                    this.add_absolute_root(path, first);
                 }
             }
-            Some(Forked::Tail(plan)) => {
-                let start = this.pattern_components.last().map_or(0, |tail| tail.start);
-                this.tail = Some(Box::new(Tail::new(&plan, start as usize)));
+            Some(Forked::Tail(plan, gave_up)) => {
+                let component = this.pattern_components[this.pattern_components.len() - 1];
+                let start = component.start as usize;
+                let index = as_u32(this.pattern_components.len() - 1);
+                this.tails
+                    .push(Tail::new(&plan.pattern[start..], start != 0, index));
+                this.has_relative_root = gave_up.has_relative_root;
+                // An absolute alternative has a tail of its own: what is left of that alternative, below its directory.
+                for (drive, dir, rest) in &gave_up.absolute {
+                    let index = as_u32(this.pattern_components.len());
+                    this.pattern_components.push(component);
+                    this.tails.push(Tail::new(rest, true, index));
+                    this.absolute_roots.push(AbsoluteRoot {
+                        path: [&this.root_of(drive)[..], &dir[..]]
+                            .concat()
+                            .into_boxed_slice(),
+                        first: vec![index],
+                    });
+                }
             }
             None => {}
         }
@@ -1739,13 +1748,29 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
         }
     }
 
-    /// The directory that `drive` and the literal components from `first` name, and the component after them.
-    fn absolute_root(&self, drive: &[u8], first: u32) -> (Vec<u8>, u32) {
-        let mut path: Vec<u8> = if drive.is_empty() {
+    /// The root directory of `drive`, or of the cwd if there is none.
+    fn root_of(&self, drive: &[u8]) -> Vec<u8> {
+        if drive.is_empty() {
             self.filesystem_root().to_vec()
         } else {
             [drive, &[bun_paths::SEP]].concat()
-        };
+        }
+    }
+
+    /// Alternatives that start in one directory are one walk of it.
+    fn add_absolute_root(&mut self, path: Vec<u8>, first: u32) {
+        match (self.absolute_roots.iter_mut()).find(|root| *root.path == *path) {
+            Some(root) => root.first.push(first),
+            None => self.absolute_roots.push(AbsoluteRoot {
+                path: path.into_boxed_slice(),
+                first: vec![first],
+            }),
+        }
+    }
+
+    /// The directory that `drive` and the literal components from `first` name, and the component after them.
+    fn absolute_root(&self, drive: &[u8], first: u32) -> (Vec<u8>, u32) {
+        let mut path = self.root_of(drive);
         let root_len = path.len();
         let mut first = first;
         loop {
@@ -2111,10 +2136,15 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
         kept
     }
 
-    /// Returns true if `set` has the tail. Then it has no other component.
+    /// The tail that `set` has, if it has one. Then it has no other component.
     #[inline]
-    fn has_tail(&self, set: &ComponentSet) -> bool {
-        set.is_set(self.pattern_components.len() - 1)
+    fn tail_of(&self, set: &ComponentSet) -> Option<&Tail> {
+        if self.tails.is_empty() {
+            return None;
+        }
+        let first_tail = self.pattern_components.len() - self.tails.len();
+        self.tails
+            .get(set.find_first_set()?.checked_sub(first_tail)?)
     }
 
     /// `below_tail_len` says how much of `dir_path` the tail reads.
@@ -2152,15 +2182,8 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
         entry_name: &[u8],
         add: &mut bool,
     ) -> ComponentSet {
-        if let Some(tail) = self.tail.as_deref() {
-            return self.eval_dir_with_tail(
-                tail,
-                active,
-                dir_path,
-                below_tail_len,
-                entry_name,
-                add,
-            );
+        if !self.tails.is_empty() {
+            return self.eval_dir_with_tail(active, dir_path, below_tail_len, entry_name, add);
         }
         self.eval_dir_components(active, entry_name, add)
     }
@@ -2170,24 +2193,23 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
     #[inline(never)]
     fn eval_dir_with_tail(
         &self,
-        tail: &Tail,
         active: &ComponentSet,
         dir_path: &[u8],
         below_tail_len: u32,
         entry_name: &[u8],
         add: &mut bool,
     ) -> ComponentSet {
-        if !self.has_tail(active) {
+        let Some(tail) = self.tail_of(active) else {
             let child = self.eval_dir_components(active, entry_name, add);
             // The pattern can end where its tail starts. Then the directory that the tail starts in is a match.
-            *add |= tail.matches_its_directory && self.has_tail(&child);
+            *add |= (self.tail_of(&child)).is_some_and(|tail| tail.matches_its_directory);
             return child;
-        }
+        };
         let mut child = self.make_set();
         let hidden = !self.dot && Self::starts_with_dot(entry_name);
         // Every directory below can have a match, but a hidden one only if the pattern can name it.
         if !(self.is_ignored)(entry_name) && (!hidden || tail.names_dot) {
-            child.set(self.pattern_components.len() - 1);
+            child.set(tail.component as usize);
         }
         *add = self.eval_tail(tail, dir_path, below_tail_len, entry_name, true);
         child
@@ -2309,8 +2331,8 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
         below_tail_len: u32,
         entry_name: &[u8],
     ) -> bool {
-        if let Some(tail) = self.tail.as_deref() {
-            return self.eval_file_with_tail(tail, active, dir_path, below_tail_len, entry_name);
+        if !self.tails.is_empty() {
+            return self.eval_file_with_tail(active, dir_path, below_tail_len, entry_name);
         }
         self.eval_file_components(active, entry_name)
     }
@@ -2320,16 +2342,15 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
     #[inline(never)]
     fn eval_file_with_tail(
         &self,
-        tail: &Tail,
         active: &ComponentSet,
         dir_path: &[u8],
         below_tail_len: u32,
         entry_name: &[u8],
     ) -> bool {
-        if self.has_tail(active) {
-            return self.eval_tail(tail, dir_path, below_tail_len, entry_name, false);
+        match self.tail_of(active) {
+            Some(tail) => self.eval_tail(tail, dir_path, below_tail_len, entry_name, false),
+            None => self.eval_file_components(active, entry_name),
         }
-        self.eval_file_components(active, entry_name)
     }
 
     fn eval_file_components(&self, active: &ComponentSet, entry_name: &[u8]) -> bool {
@@ -2370,7 +2391,7 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
 
     #[inline]
     fn eval_impl(&self, active: &ComponentSet, entry_name: &[u8]) -> bool {
-        if self.tail.is_some() && self.has_tail(active) {
+        if !self.tails.is_empty() && self.tail_of(active).is_some() {
             return !(self.is_ignored)(entry_name);
         }
         self.eval_impl_components(active, entry_name)
@@ -2997,9 +3018,10 @@ impl Forks {
         if plan.from != start_byte {
             return None;
         }
-        if let Some(built) = ForkBuilder::new(plan, make_component).build(components) {
-            return Some(Forked::Components(built));
-        }
+        let gave_up = match ForkBuilder::new(plan, make_component).build(components) {
+            Ok(built) => return Some(Forked::Components(built)),
+            Err(gave_up) => gave_up,
+        };
         let Forks::At(plan) = core::mem::replace(self, Forks::Nowhere) else {
             return None;
         };
@@ -3016,7 +3038,7 @@ impl Forks {
             syntax_hint: SyntaxHint::Tail,
             ..Default::default()
         });
-        Some(Forked::Tail(plan))
+        Some(Forked::Tail(plan, gave_up))
     }
 }
 
@@ -3024,7 +3046,7 @@ impl Forks {
 enum Forked {
     Components(Built),
     /// One `SyntaxHint::Tail` component.
-    Tail(Box<ForkPlan>),
+    Tail(Box<ForkPlan>, GaveUp),
 }
 
 /// What a pattern says from where components cannot say it, for example from a group that repeats across separators.
@@ -3038,24 +3060,29 @@ struct Tail {
     ends_with_separator: bool,
     /// The pattern can end with the separator before the tail, so the directory that the tail starts in is a match.
     matches_its_directory: bool,
+    /// Index of its component.
+    component: u32,
 }
 
 impl Tail {
-    /// The tail of the pattern of `plan` from the index `start`, which is where a path segment starts.
-    fn new(plan: &ForkPlan, start: usize) -> Tail {
+    /// `text` is a pattern from where a path segment starts. `is_after_separator` says if a separator is before it.
+    fn new(text: &[u8], is_after_separator: bool, component: u32) -> Tail {
         let mut pattern = Vec::new();
-        push_without_negation(&mut pattern, &plan.pattern[start..]);
+        push_without_negation(&mut pattern, text);
         let shape = Shape::of(&pattern);
         let matches_empty_path =
             crate::matcher::match_prepared::<{ cfg!(windows) }>(&pattern, &shape, b"", Dots::Match)
                 .matches();
-        // The whole pattern says if a separator can end it: the tail can leave the end to the separator before it.
+        // If every part of the tail can match nothing, the separator before it ends the pattern.
+        let before: &[u8] = if is_after_separator { b"/" } else { b"" };
+        let whole = [before, &pattern[..]].concat();
         let ends_with_separator =
-            ends_with_separator(&plan.pattern, 0..plan.pattern.len(), &plan.shape, 0);
+            ends_with_separator(&whole, 0..whole.len(), &Shape::of(&whole), 0);
         Tail {
             names_dot: Tail::names_dot(&pattern),
             ends_with_separator,
             matches_its_directory: ends_with_separator && matches_empty_path,
+            component,
             pattern: pattern.into_boxed_slice(),
             shape,
         }
@@ -3267,6 +3294,8 @@ struct Block {
     has_components: bool,
     /// Index of its first component in the component vector, once it is there.
     placed: u32,
+    /// A way from it goes into a group that repeats across separators, which is not for components.
+    repeats: bool,
 }
 
 /// Makes the components for a pattern in which a group crosses a separator. The alternatives share what follows the group.
@@ -3287,6 +3316,16 @@ struct ForkBuilder<'p> {
     cost: usize,
     /// Where each absolute alternative goes on: after a drive (none for the root directory), at a block.
     absolute: Vec<(Vec<u8>, u32)>,
+    /// Some block `repeats`.
+    repeats: bool,
+}
+
+/// What a `ForkBuilder` knows of a pattern that is not for components: where its tails start.
+struct GaveUp {
+    /// For each absolute alternative: its drive (none for the root directory), the directory that its literal segments name, and the pattern after them.
+    absolute: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)>,
+    /// Some alternative is a path below the cwd.
+    has_relative_root: bool,
 }
 
 /// The components that a `ForkBuilder` made.
@@ -3329,20 +3368,25 @@ impl<'p> ForkBuilder<'p> {
             scanned_at: vec![NONE; plan.pattern.len() + 1],
             cost: 0,
             absolute: Vec::new(),
+            repeats: false,
         }
     }
 
-    /// Appends the components to `components`. Returns `None` if the pattern is not for components.
-    fn build(mut self, components: &mut Vec<Component>) -> Option<Built> {
+    /// Appends the components to `components`, if the pattern is for components.
+    fn build(mut self, components: &mut Vec<Component>) -> Result<Built, GaveUp> {
         let budget = (self.pattern.len() * 64 + (1 << 16)).min(1 << 30);
         let root = self.block_for(self.from, NONE);
         // Scanning a block adds the blocks that its components lead to.
         let mut scanned = 0;
         while scanned < self.blocks.len() {
-            if !self.scan(as_u32(scanned)) || self.cost > budget {
-                return None;
-            }
+            self.scan(as_u32(scanned));
             scanned += 1;
+            if self.cost > budget {
+                return Err(self.gave_up(root, scanned));
+            }
+        }
+        if self.repeats {
+            return Err(self.gave_up(root, scanned));
         }
         // A block leads only to blocks further into the pattern, so those are known first.
         for at in (0..self.block_at.len()).rev() {
@@ -3359,12 +3403,12 @@ impl<'p> ForkBuilder<'p> {
         };
         if ends_pattern && let Some(before) = components.last().copied() {
             // A walk of an absolute pattern starts after its literal components, so it would not see the new one.
-            if bun_paths::is_absolute(self.pattern) {
-                return None;
-            }
-            // The component before the fork can end the pattern too: with the separator after it, as an alternative.
             let end = before.start + before.len + 1;
-            let ending = (self.make_component)(&self.pattern[..end as usize], before.start, end)?;
+            let ending = (self.make_component)(&self.pattern[..end as usize], before.start, end);
+            let (false, Some(ending)) = (bun_paths::is_absolute(self.pattern), ending) else {
+                return Err(self.gave_up(root, scanned));
+            };
+            // The component before the fork can end the pattern too: with the separator after it, as an alternative.
             let index = components.len();
             if has_components {
                 components[index - 1].alternative_follows = true;
@@ -3386,11 +3430,54 @@ impl<'p> ForkBuilder<'p> {
                 absolute.push((drive, self.place(block, components)));
             }
         }
-        Some(Built {
+        Ok(Built {
             text: self.text,
             absolute,
             has_relative_root,
         })
+    }
+
+    /// For a pattern that is not for components: where its tails start. Only the first `scanned` blocks are known.
+    fn gave_up(&self, root: u32, scanned: usize) -> GaveUp {
+        let mut absolute = Vec::new();
+        for (drive, block) in &self.absolute {
+            // The tail of an absolute alternative starts in the directory that its literal segments name.
+            let mut dir: Vec<u8> = Vec::new();
+            let mut block = *block as usize;
+            while block < scanned {
+                let it = &self.blocks[block];
+                let [node] = &it.nodes[..] else { break };
+                let end = node.start + node.len;
+                let segment = (self.make_component)(&self.text[..end as usize], node.start, end);
+                let is_literal = segment.is_some_and(|it| it.syntax_hint == SyntaxHint::Literal);
+                if it.repeats || it.ends_pattern || node.next == NONE || !is_literal {
+                    break;
+                }
+                if !dir.is_empty() {
+                    dir.push(bun_paths::SEP);
+                }
+                dir.extend_from_slice(&self.text[node.start as usize..end as usize]);
+                block = node.next as usize;
+            }
+            // What is left of each alternative that the block is in, then what follows its group.
+            let mut rest: Vec<u8> = Vec::new();
+            let (mut at, mut chosen) = (self.blocks[block].at, self.blocks[block].chosen);
+            while let Some(it) = self.chosen.get(chosen as usize) {
+                rest.extend_from_slice(&self.pattern[at as usize..it.end as usize]);
+                (at, chosen) = (it.after_group, it.outer);
+            }
+            rest.extend_from_slice(&self.pattern[at as usize..]);
+            let tail = (drive.clone(), dir, rest);
+            // With nothing left, only the directory itself can match, and a walk lists entries.
+            if !tail.2.is_empty() && !absolute.contains(&tail) {
+                absolute.push(tail);
+            }
+        }
+        let root = &self.blocks[root as usize];
+        GaveUp {
+            absolute,
+            has_relative_root: self.from != 0 || root.repeats || !root.nodes.is_empty(),
+        }
     }
 
     /// Moves over the ends of alternatives and over separators: the index where the next segment starts.
@@ -3419,6 +3506,7 @@ impl<'p> ForkBuilder<'p> {
                 ends_pattern: false,
                 has_components: false,
                 placed: NONE,
+                repeats: false,
             });
         }
         self.block_at[at as usize]
@@ -3433,8 +3521,8 @@ impl<'p> ForkBuilder<'p> {
         matches!(self.pattern.get(at as usize), None | Some(b'/'))
     }
 
-    /// Finds the first component on every way from `block`. Returns false if the pattern is not for components.
-    fn scan(&mut self, block: u32) -> bool {
+    /// Finds the first component on every way from `block`.
+    fn scan(&mut self, block: u32) {
         let pattern = self.pattern;
         let is_first_segment = self.from == 0 && self.blocks[block as usize].at == 0;
         let mut ways = vec![Way {
@@ -3505,7 +3593,9 @@ impl<'p> ForkBuilder<'p> {
                     continue;
                 }
                 if kind == GroupKind::Repeated {
-                    return false;
+                    self.blocks[block as usize].repeats = true;
+                    self.repeats = true;
+                    continue 'ways;
                 }
 
                 let alternatives: Vec<(core::ops::Range<usize>, bool)> = (shape
@@ -3557,7 +3647,6 @@ impl<'p> ForkBuilder<'p> {
                 way.cursor = as_u32(end);
             }
         }
-        true
     }
 
     fn node(&mut self, text: &[u8], next: u32) -> Node {
