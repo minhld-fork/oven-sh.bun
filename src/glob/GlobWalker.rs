@@ -1503,15 +1503,96 @@ struct Roots {
 }
 
 impl Roots {
-    /// Alternatives that start in one directory are one walk of it.
-    fn add_absolute(&mut self, path: Vec<u8>, first: u32) {
-        match (self.absolute.iter_mut()).find(|root| *root.path == *path) {
-            Some(root) => root.first.push(first),
-            None => self.absolute.push(AbsoluteRoot {
-                path: path.into_boxed_slice(),
-                first: vec![first],
-            }),
+    /// Takes what `Forks::build` made. The text of its components goes after `pattern`, and each tail gets a component.
+    #[cold]
+    fn of(
+        forked: Forked,
+        pattern: &mut Box<[u8]>,
+        components: &mut Vec<Component>,
+        cwd: &[u8],
+    ) -> Roots {
+        let mut roots = Roots {
+            tails: Vec::new(),
+            absolute: Vec::new(),
+            has_relative: true,
+        };
+        match forked {
+            Forked::Components(built) => {
+                *pattern = [&pattern[..], &built.text[..]].concat().into_boxed_slice();
+                roots.has_relative = built.has_relative_root;
+                for (drive, first) in &built.absolute {
+                    // The walk starts in the directory that the literal components name.
+                    let mut path = root_of(cwd, drive);
+                    let root_len = path.len();
+                    let mut first = *first;
+                    loop {
+                        let component = &components[first as usize];
+                        // The last component stays: the walk matches an entry with it.
+                        if component.alternative_follows
+                            || component.is_last()
+                            || component.syntax_hint != SyntaxHint::Literal
+                        {
+                            break;
+                        }
+                        path.extend_from_slice(component.pattern_slice(pattern));
+                        path.push(bun_paths::SEP);
+                        first = component.next;
+                    }
+                    // Only the root directory ends with a separator.
+                    if path.len() > root_len {
+                        path.pop();
+                    }
+                    // Alternatives that start in one directory are one walk of it.
+                    match (roots.absolute.iter_mut()).find(|root| *root.path == *path) {
+                        Some(root) => root.first.push(first),
+                        None => roots.absolute.push(AbsoluteRoot {
+                            path: path.into_boxed_slice(),
+                            first: vec![first],
+                        }),
+                    }
+                }
+            }
+            Forked::Tail(plan, gave_up) => {
+                let component = components[components.len() - 1];
+                let start = component.start as usize;
+                let index = as_u32(components.len() - 1);
+                roots
+                    .tails
+                    .push(Tail::new(&plan.pattern[start..], start != 0, index));
+                roots.has_relative = gave_up.has_relative_root;
+                // An absolute alternative has a tail of its own: what is left of that alternative, below its directory.
+                for (drive, dir, rest) in &gave_up.absolute {
+                    let index = as_u32(components.len());
+                    components.push(component);
+                    roots.tails.push(Tail::new(rest, true, index));
+                    roots.absolute.push(AbsoluteRoot {
+                        path: [&root_of(cwd, drive)[..], &dir[..]]
+                            .concat()
+                            .into_boxed_slice(),
+                        first: vec![index],
+                    });
+                }
+            }
         }
+        roots
+    }
+}
+
+/// The root directory, which on Windows is the one of the drive of `cwd`.
+fn filesystem_root(cwd: &[u8]) -> &[u8] {
+    if IS_WINDOWS {
+        resolve_path::windows_filesystem_root(cwd)
+    } else {
+        b"/"
+    }
+}
+
+/// The root directory of `drive`, or of `cwd` if there is none.
+fn root_of(cwd: &[u8], drive: &[u8]) -> Vec<u8> {
+    if drive.is_empty() {
+        filesystem_root(cwd).to_vec()
+    } else {
+        [drive, &[bun_paths::SEP]].concat()
     }
 }
 
@@ -1696,46 +1777,14 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
             &mut this.end_byte_of_basename_excluding_special_syntax,
             &mut this.basename_excluding_special_syntax_component_idx,
         )?;
-        let mut roots = Roots {
-            tails: Vec::new(),
-            absolute: Vec::new(),
-            has_relative: true,
-        };
-        match forked {
-            // The components that a `ForkBuilder` made have their text after the pattern.
-            Some(Forked::Components(built)) => {
-                this.pattern = [&this.pattern[..], &built.text[..]]
-                    .concat()
-                    .into_boxed_slice();
-                roots.has_relative = built.has_relative_root;
-                for (drive, first) in &built.absolute {
-                    let (path, first) = this.absolute_root(drive, *first);
-                    roots.add_absolute(path, first);
-                }
-            }
-            Some(Forked::Tail(plan, gave_up)) => {
-                let component = this.pattern_components[this.pattern_components.len() - 1];
-                let start = component.start as usize;
-                let index = as_u32(this.pattern_components.len() - 1);
-                roots
-                    .tails
-                    .push(Tail::new(&plan.pattern[start..], start != 0, index));
-                roots.has_relative = gave_up.has_relative_root;
-                // An absolute alternative has a tail of its own: what is left of that alternative, below its directory.
-                for (drive, dir, rest) in &gave_up.absolute {
-                    let index = as_u32(this.pattern_components.len());
-                    this.pattern_components.push(component);
-                    roots.tails.push(Tail::new(rest, true, index));
-                    roots.absolute.push(AbsoluteRoot {
-                        path: [&this.root_of(drive)[..], &dir[..]]
-                            .concat()
-                            .into_boxed_slice(),
-                        first: vec![index],
-                    });
-                }
-            }
-            None => {}
-        }
+        let roots = forked.map(|forked| {
+            Roots::of(
+                forked,
+                &mut this.pattern,
+                &mut this.pattern_components,
+                &this.cwd,
+            )
+        });
         let mut has_double = false;
         let mut has_dot = false;
         for (index, component) in this.pattern_components.iter_mut().enumerate() {
@@ -1752,10 +1801,12 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
                 _ => {}
             }
         }
-        // The components of absolute alternatives are after the others, so a `**` can be after the `.` that follows it.
-        this.has_dots_among_others |= has_dot && !roots.absolute.is_empty();
-        if !roots.tails.is_empty() || !roots.absolute.is_empty() || !roots.has_relative {
-            this.roots = Some(Box::new(roots));
+        if let Some(roots) = roots {
+            // The components of absolute alternatives are after the others, so a `**` can be after the `.` that follows it.
+            this.has_dots_among_others |= has_dot && !roots.absolute.is_empty();
+            if !roots.tails.is_empty() || !roots.absolute.is_empty() || !roots.has_relative {
+                this.roots = Some(Box::new(roots));
+            }
         }
 
         // copy arena after all allocations are successful
@@ -1769,20 +1820,7 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
 
     /// The root directory, which on Windows is the one of the cwd's drive.
     fn filesystem_root(&self) -> &[u8] {
-        if IS_WINDOWS {
-            resolve_path::windows_filesystem_root(&self.cwd)
-        } else {
-            b"/"
-        }
-    }
-
-    /// The root directory of `drive`, or of the cwd if there is none.
-    fn root_of(&self, drive: &[u8]) -> Vec<u8> {
-        if drive.is_empty() {
-            self.filesystem_root().to_vec()
-        } else {
-            [drive, &[bun_paths::SEP]].concat()
-        }
+        filesystem_root(&self.cwd)
     }
 
     /// The directories that absolute alternatives start in.
@@ -1793,31 +1831,6 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
     /// Returns true if some alternative is a path below the cwd.
     fn has_relative_root(&self) -> bool {
         (self.roots.as_deref()).is_none_or(|roots| roots.has_relative)
-    }
-
-    /// The directory that `drive` and the literal components from `first` name, and the component after them.
-    fn absolute_root(&self, drive: &[u8], first: u32) -> (Vec<u8>, u32) {
-        let mut path = self.root_of(drive);
-        let root_len = path.len();
-        let mut first = first;
-        loop {
-            let component = &self.pattern_components[first as usize];
-            // The last component stays: the walk matches an entry with it.
-            if component.alternative_follows
-                || component.is_last()
-                || component.syntax_hint != SyntaxHint::Literal
-            {
-                break;
-            }
-            path.extend_from_slice(component.pattern_slice(&self.pattern));
-            path.push(bun_paths::SEP);
-            first = component.next;
-        }
-        // Only the root directory ends with a separator.
-        if path.len() > root_len {
-            path.pop();
-        }
-        (path, first)
     }
 
     pub(crate) fn handle_sys_err_with_path(&mut self, err: &SysError, path_buf: &ZStr) -> SysError {
