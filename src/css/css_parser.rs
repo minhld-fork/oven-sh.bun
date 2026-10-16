@@ -1448,10 +1448,6 @@ mod rule_parsers {
                         iter.parser.important_declarations.clear();
                         errors.push(e);
                     } else {
-                        if iter.parser.options.error_recovery {
-                            iter.parser.options.warn(&e);
-                            continue;
-                        }
                         return Err(e);
                     }
                 }
@@ -1459,13 +1455,7 @@ mod rule_parsers {
 
             if parse_declarations {
                 if !errors.is_empty() {
-                    if self.options.error_recovery {
-                        for e in errors {
-                            self.options.warn(&e);
-                        }
-                    } else {
-                        return Err(errors.remove(0));
-                    }
+                    return Err(errors.remove(0));
                 }
             }
 
@@ -2619,11 +2609,6 @@ mod stylesheet_impl {
 
             while let Some(result) = rule_list_parser.next() {
                 if let Err(e) = result {
-                    let result_options = rule_list_parser.parser.options;
-                    if result_options.error_recovery {
-                        // todo_stuff.warn
-                        continue;
-                    }
                     return Err(Err::from_parse_error(e, options.filename));
                 }
             }
@@ -2890,8 +2875,6 @@ pub struct ParserOptions<'a> {
     /// The source index to assign to all parsed rules. Impacts the source map
     /// when the style sheet is serialized.
     pub(crate) source_index: u32,
-    /// Whether to ignore invalid rules and declarations rather than erroring.
-    pub(crate) error_recovery: bool,
     /// A list that will be appended to when a warning occurs.
     ///
     /// Stored as a raw `NonNull<Log>` so `warn(&self)`
@@ -2949,7 +2932,6 @@ impl<'a> ParserOptions<'a> {
             filename: b"",
             css_modules: None,
             source_index: 0,
-            error_recovery: false,
             logger: log.map(core::ptr::NonNull::from),
             flags: ParserFlags::default(),
             _lt: core::marker::PhantomData,

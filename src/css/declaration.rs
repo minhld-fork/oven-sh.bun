@@ -169,15 +169,9 @@ impl DeclarationBlock<'static> {
         let mut parser = css::RuleBodyParser::new(input, &mut decl_parser);
 
         while let Some(res) = parser.next() {
-            if let Err(e) = res {
-                if options.error_recovery {
-                    options.warn(&e);
-                    continue;
-                }
-                // `declarations`/`important_declarations` are bumpalo Vec<Property> and
-                // drop on this early return; freeing them is implicit via Drop.
-                return Err(e);
-            }
+            // `declarations`/`important_declarations` are bumpalo Vec<Property> and
+            // drop on this early return; freeing them is implicit via Drop.
+            res?;
         }
 
         Ok(DeclarationBlock {
