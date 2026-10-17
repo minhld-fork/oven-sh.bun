@@ -308,7 +308,7 @@ public:
     /* Write in three levels of prioritization: cork-buffer, syscall, socket-buffer. Always drain if possible.
      * Returns pair of bytes written (anywhere) and wheter or not this call resulted in the polling for
      * writable (or we are in a state that implies polling for writable).
-     * src can have any length. nextLength is what the caller writes behind it. */
+     * src can have any length. nextLength is what the caller writes behind it: where src is queued, the queue leaves room for that. */
     std::pair<size_t, bool> write(const char *src, size_t length, bool optionally = false, size_t nextLength = 0) {
         /* Fake success if closed, simple fix to allow uncork of closed socket to succeed */
         if (us_socket_is_closed((us_socket_t *) this)) {
@@ -335,6 +335,9 @@ public:
                     return {0, true};
                 } else {
                     /* This path is horrible and points towards erroneous usage */
+                    if (nextLength) {
+                        asyncSocketData->buffer.reserve(asyncSocketData->buffer.length() + length + nextLength);
+                    }
                     asyncSocketData->buffer.append(src, length);
                     return {length, true};
                 }
@@ -358,6 +361,9 @@ public:
                     /* Fall through to default return */
                 } else {
                     /* Chunk doesn't fit; flush cork + write the rest. */
+                    if (length > INT_MAX) [[unlikely]] {
+                        return writeOverIntMax(src, length, optionally, nextLength);
+                    }
                     return writeFramed({}, src, length, {}, optionally);
                 }
             } else {
