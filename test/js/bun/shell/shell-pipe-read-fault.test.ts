@@ -274,6 +274,18 @@ while (leaked.length > 0 && Date.now() < deadline) {
 console.log(JSON.stringify({ exitCode: last.exitCode, stderr: last.stderr.toString().trim(), leaked }));
 `;
 
+// The builtin `cat`s of one script share the reader of the script's stdin. The
+// first cat dies on its first chunk (the write to /dev/full fails while the
+// chunk is being delivered), and with captured output the second cat starts
+// before that delivery returns. The fetch holds the script back until the test
+// has closed stdin, so the hang-up is in the same wakeup as the chunk.
+const CAT_JOIN_FIXTURE = /* js */ `
+import { $ } from "bun";
+await (await fetch(process.env.RELEASE_URL)).text();
+const r = await $\`cat > /dev/full || echo first-failed; cat && echo second-ok\`.quiet().nothrow();
+console.log(JSON.stringify({ exitCode: r.exitCode, stdout: r.stdout.toString() }));
+`;
+
 let shimPath: string;
 let dir: ReturnType<typeof tempDir> | undefined;
 
@@ -287,6 +299,7 @@ beforeAll(async () => {
     "poll-chunk.js": POLL_CHUNK_FIXTURE,
     "tee-chunk.js": TEE_CHUNK_FIXTURE,
     "stdin-blob.js": STDIN_BLOB_FIXTURE,
+    "cat-join.js": CAT_JOIN_FIXTURE,
   });
   shimPath = join(String(dir), "shim.so");
   await using ccProc = Bun.spawn({
@@ -571,6 +584,56 @@ test.concurrent.skipIf(!isLinux || !cc)(
   async () => {
     expect(await runStdinBlobFixture(["SHELL_FAIL_EPOLL_IN"], "pipeline")).toEqual({
       parsed: { exitCode: ENOMEM, stderr: "", leaked: [] },
+      stderr: expect.any(String),
+      exitCode: 0,
+    });
+  },
+);
+
+// A builtin `cat` that starts while the shared stdin reader is delivering a
+// chunk joins that read: the read loop already on the stack goes on for it (to
+// EOF here, because the writer hung up). Only the first `cat` registers the
+// poll, so with every later epoll_ctl on stdin failing the second `cat` still
+// reads to EOF. A `cat` that armed a read of its own from inside the delivery
+// would fail with ENOMEM instead, and without the fault it would leave behind
+// a wakeup that nobody waits for.
+test.concurrent.skipIf(!isLinux || !cc)(
+  "a builtin cat that starts while stdin is being delivered does not register the poll again",
+  async () => {
+    const pinged = Promise.withResolvers<(response: Response) => void>();
+    await using server = Bun.serve({
+      port: 0,
+      fetch: () => new Promise<Response>(release => pinged.resolve(release)),
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "cat-join.js", "--debug-crash-handler-use-trace-string"],
+      cwd: String(dir),
+      env: {
+        ...shimEnv([], { SHELL_FAIL_EPOLL_FROM: "2" }),
+        BUN_ENABLE_EXPERIMENTAL_SHELL_BUILTINS: "1",
+        RELEASE_URL: server.url.href,
+      },
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const exitedEarly = proc.exited.then(code => {
+      throw new Error(`the fixture exited with code ${code} before it asked to start the script`);
+    });
+    const release = await Promise.race([pinged.promise, exitedEarly]);
+    proc.stdin.write("hi\n");
+    await proc.stdin.end();
+    release(new Response());
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    const line = stdout.trim().split("\n").pop() ?? "";
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      parsed = line;
+    }
+    expect({ parsed, stderr, exitCode }).toEqual({
+      parsed: { exitCode: 0, stdout: "first-failed\nsecond-ok\n" },
       stderr: expect.any(String),
       exitCode: 0,
     });

@@ -41,17 +41,29 @@ pub(crate) type ReaderImpl = bun_io::BufferedReader;
 
 struct State {
     fd: Fd,
-    /// Bytes the underlying reader produced while `readers` was empty, handed
-    /// to the next listener ahead of anything read for it. See `deliver`.
+    /// Bytes of a read that `pause()` could not recall: a `uv_fs_read` that
+    /// was already running when the last listener left. The next listener gets
+    /// them first; see `deliver_parked`.
+    #[cfg(windows)]
     buf: Vec<u8>,
+    /// Listeners of the read in progress; see `take_readers`.
     readers: Readers,
-    /// The raw `sys::Error`. `SystemError` is not `Clone`
-    /// in the Rust port yet, so we keep the source error to re-derive a fresh
-    /// `SystemError` per callee in `on_reader_done_cb`.
-    raw_err: Option<sys::Error>,
     evtloop: EventLoopHandle,
     #[cfg(windows)]
     is_reading: bool,
+    /// Set once the reader reported EOF. The Windows reader closes its libuv
+    /// source (and with it the fd) at EOF, so a listener that arrives later has
+    /// nothing left to read; see `start`.
+    #[cfg(windows)]
+    reached_eof: bool,
+    /// A read loop of `reader` is delivering a chunk on this stack; see `start`.
+    #[cfg(not(windows))]
+    delivering: bool,
+    /// `ReaderImpl::start()` is on the stack; see `on_reader_error`.
+    #[cfg(not(windows))]
+    starting: bool,
+    #[cfg(not(windows))]
+    start_error: Option<sys::Error>,
     /// Weak self-ref so `keepalive()` can bump the strong count from `&self`
     /// without unsafe Arc-pointer reconstruction. Set via `Arc::new_cyclic` in
     /// `init()` (the sole constructor).
@@ -92,14 +104,15 @@ impl IOReader {
         // held by the bun_io read loop never overlaps a `&mut State` derived in a
         // vtable callback (see struct doc comment).
         //
-        // Reached from inside `on_read_chunk_cb` / `on_reader_done_cb` only
-        // through `pause()`: the posix read loops dispatch both through a raw
-        // pointer and a copied vtable, holding no borrow across the dispatch,
-        // and `WindowsBufferedReader::on_read_chunk` launders its receiver
-        // around the dispatch so that the parent can pause it from there (as
-        // `FileReader::set_flowing` does). Must not be reached from
-        // `on_reader_error`: `start()` receives that one from inside
-        // `ReaderImpl::start()`, i.e. under its `&mut self`.
+        // POSIX: the read loop dispatches every callback through a raw pointer
+        // and a copied vtable and holds no borrow across it, so a callback may
+        // pause the reader and a command started from a notification may
+        // `start()` it. The one dispatch that runs under a `&mut ReaderImpl`
+        // is a registration failure reported from inside `ReaderImpl::start()`;
+        // `on_reader_error` defers that one (`State::starting`).
+        // Windows: `on_read_chunk` launders its receiver around the dispatch so
+        // that the parent can pause from there (as `FileReader::set_flowing`
+        // does). The done and error callback bodies do not reach this.
         unsafe { &mut *self.reader.get() }
     }
 
@@ -139,12 +152,20 @@ impl IOReader {
             reader: UnsafeCell::new(reader),
             state: UnsafeCell::new(State {
                 fd,
+                #[cfg(windows)]
                 buf: Vec::new(),
                 readers: Readers::new(),
-                raw_err: None,
                 evtloop,
                 #[cfg(windows)]
                 is_reading: false,
+                #[cfg(windows)]
+                reached_eof: false,
+                #[cfg(not(windows))]
+                delivering: false,
+                #[cfg(not(windows))]
+                starting: false,
+                #[cfg(not(windows))]
+                start_error: None,
                 self_weak: std::sync::Weak::clone(w),
                 read_guards: Vec::new(),
                 interp: None,
@@ -181,8 +202,12 @@ impl IOReader {
 
     pub(crate) fn memory_cost(&self) -> usize {
         let s = self.state();
+        #[cfg(windows)]
+        let parked = s.buf.capacity();
+        #[cfg(not(windows))]
+        let parked = 0;
         core::mem::size_of::<IOReader>()
-            + s.buf.capacity()
+            + parked
             + s.readers.capacity() * core::mem::size_of::<ChildPtr>()
     }
 
@@ -207,31 +232,44 @@ impl IOReader {
         let _ = reading;
     }
 
-    /// Idempotent function to start the reading; also resumes after `pause()`.
-    /// Anything in `State::buf` is deliberately not delivered from here but
-    /// from the next read callback (`flush_buffered`): the caller is running
-    /// inside the trampoline, and delivering would re-enter it.
+    /// Starts the read for a listener that `add_reader` just registered, or
+    /// joins the read that is already in progress. Idempotent; resumes after
+    /// `pause()`.
     pub(crate) fn start(&self) -> Yield {
         #[cfg(not(windows))]
         {
             let r = self.reader();
             r.unpause();
-            let need_start = match &r.handle {
-                bun_io::pipes::PollOrFd::Closed => true,
-                bun_io::pipes::PollOrFd::Poll(p) => !p.is_registered(),
-                bun_io::pipes::PollOrFd::Fd(_) => true,
-            };
-            if need_start {
-                let fd = self.state().fd;
-                if let Err(e) = r.start(fd, true) {
-                    self.on_reader_error(&e);
-                }
+            if self.state().delivering {
+                // The read loop that is delivering a chunk serves this listener
+                // too: it re-arms from the `bool` the chunk callback returns, or
+                // reads on to EOF after a hang-up. Arming here as well would
+                // leave a wakeup that nobody waits for.
+                return Yield::suspended();
             }
-            return Yield::suspended();
+            // A `cat` that starts after a failed read reads the fd again.
+            r.flags.remove(bun_io::pipe_reader::PosixFlags::READ_FAILED);
+            // Armed for another listener: that wakeup serves this one too.
+            if r.has_pending_read() {
+                return Yield::suspended();
+            }
+            let fd = self.state().fd;
+            self.state().starting = true;
+            let started = r.start(fd, true);
+            let s = self.state();
+            s.starting = false;
+            match s.start_error.take().or(started.err()) {
+                Some(err) => self.complete_listeners(Some(&err)),
+                None => Yield::suspended(),
+            }
         }
         #[cfg(windows)]
         {
             let s = self.state();
+            if s.reached_eof {
+                self.deliver_parked();
+                return self.complete_listeners(None);
+            }
             if s.is_reading {
                 // The read issued for the previous listener is still in
                 // flight (`pause()` could not cancel it); clearing the pause
@@ -241,7 +279,8 @@ impl IOReader {
             }
             s.is_reading = true;
             if let Err(e) = self.reader().start_with_current_pipe() {
-                self.on_reader_error(&e);
+                self.set_reading(false);
+                return self.complete_listeners(Some(&e));
             }
             Yield::suspended()
         }
@@ -270,8 +309,15 @@ impl IOReader {
     /// Nobody is listening any more, so stop consuming the fd: what has not
     /// been read yet stays in it for whatever reads it next (a later `cat` on
     /// this reader, or a subprocess inheriting the fd), as it would after a
-    /// real `cat` exited. `start()` resumes.
+    /// real `cat` exited. Called wherever `readers` becomes empty; `start()`
+    /// is the only resume.
     fn pause(&self) {
+        // The done callback runs under the Windows reader's `&mut self`, and a
+        // reader that reached EOF has nothing left to stop.
+        #[cfg(windows)]
+        if self.state().reached_eof {
+            return;
+        }
         self.reader().pause();
     }
 
@@ -283,14 +329,23 @@ impl IOReader {
         // memory.
         let _keepalive = self.keepalive();
         self.set_reading(false);
-        self.flush_buffered();
+        #[cfg(windows)]
+        self.deliver_parked();
+        #[cfg(not(windows))]
+        {
+            self.state().delivering = true;
+        }
         self.deliver(chunk);
+        #[cfg(not(windows))]
+        {
+            self.state().delivering = false;
+        }
 
         // No re-arm here: the posix read loop re-arms from the `bool` we
-        // return, and on Windows `on_file_read` re-arms unless the reader is
-        // paused (`WindowsBufferedReader::on_read` also clears the chunk
-        // buffer). A listener-less reader was paused by `deliver` /
-        // `remove_reader`, so the `false` returned for it is only advisory.
+        // return (and stops for a reader that `remove_reader` paused, also
+        // after a hang-up), and on Windows `on_file_read` re-arms unless the
+        // reader is paused (`WindowsBufferedReader::on_read` also clears the
+        // chunk buffer).
         let should_continue =
             has_more != bun_io::ReadState::Eof && !self.state().readers.is_empty();
         if should_continue {
@@ -299,20 +354,22 @@ impl IOReader {
         should_continue
     }
 
-    /// Hands `chunk` to the listeners, or keeps it if there are none.
-    ///
-    /// Chunks can arrive without listeners: `pause()` does not stop a read
-    /// that is already in flight (Windows), and the posix loop drains a
-    /// hung-up pipe to EOF regardless of what we return. Bytes the kernel has
-    /// already given us cannot be put back, so they wait in `State::buf` for
-    /// the next listener (`flush_buffered`) instead of being dropped.
+    /// Hands `chunk` to every listener.
     fn deliver(&self, chunk: &[u8]) {
-        let s = self.state();
-        if s.readers.is_empty() {
-            s.buf.extend_from_slice(chunk);
+        // `pause()` does not stop a `uv_fs_read` that is already running, and
+        // bytes the kernel handed over cannot be put back: they wait for the
+        // next listener.
+        #[cfg(windows)]
+        if self.state().readers.is_empty() {
+            self.state().buf.extend_from_slice(chunk);
             self.pause();
             return;
         }
+        #[cfg(not(windows))]
+        debug_assert!(
+            !self.state().readers.is_empty(),
+            "a reader without listeners is paused and reads nothing"
+        );
         // NOTE: reshaped for borrowck — `dispatch_read_chunk`/`run_yield`
         // both re-derive `state()` (and the interpreter callback may re-enter
         // `add_reader`/`remove_reader`), so we must NOT hold a long-lived
@@ -332,31 +389,34 @@ impl IOReader {
         }
     }
 
-    /// Delivers what `deliver` set aside once there is a listener again,
-    /// ahead of the next chunk or the EOF of the read `start()` issued for it.
-    /// Not ahead of a read error: `start()` can report one synchronously from
-    /// inside `ReaderImpl::start()` (see `reader()`), and a `cat` discards its
-    /// pending output on a read error anyway.
-    fn flush_buffered(&self) {
+    /// Delivers what `deliver` set aside, once there is a listener again:
+    /// ahead of the next chunk or of the EOF. Not ahead of a read error: a
+    /// `cat` discards its pending output on a read error anyway.
+    #[cfg(windows)]
+    fn deliver_parked(&self) {
         let s = self.state();
         if s.buf.is_empty() || s.readers.is_empty() {
             return;
         }
-        let buffered = core::mem::take(&mut s.buf);
-        self.deliver(&buffered);
+        let parked = core::mem::take(&mut s.buf);
+        self.deliver(&parked);
     }
 
     fn on_reader_error(&self, err: &sys::Error) {
+        // A registration failure reported from inside `ReaderImpl::start()`,
+        // under its `&mut self` and inside the trampoline of the `cat` that is
+        // starting: `start()` completes the listeners once that call returned.
+        #[cfg(not(windows))]
+        if self.state().starting {
+            self.state().start_error = Some(err.clone());
+            return;
+        }
         // `dispatch_reader_done` may drop the last external Arc; keep `self`
         // alive across the loop.
         let _keepalive = self.keepalive();
         self.set_reading(false);
-        let s = self.state();
-        s.raw_err = Some(err.clone());
-        // NOTE: reshaped for borrowck — copy out before dispatching.
-        let readers: Vec<ChildPtr> = s.readers.clone();
-        let interp = s.interp;
-        for r in readers {
+        let interp = self.state().interp;
+        for r in self.take_readers() {
             // Re-derive a fresh SystemError per callee (see
             // IOWriter.on_error note).
             let ee = err.to_shell_system_error();
@@ -371,18 +431,49 @@ impl IOReader {
         // Hold a strong ref across the body.
         let _keepalive = self.keepalive();
         self.set_reading(false);
-        self.flush_buffered();
-        let s = self.state();
-        let readers: Vec<ChildPtr> = s.readers.clone();
-        let interp = s.interp;
-        // `SystemError` isn't `Clone` yet, so we keep the source `sys::Error`
-        // (which IS `Clone`) and re-derive a fresh `SystemError` per callee —
-        // same approach as `on_reader_error`.
-        let raw_err = s.raw_err.clone();
-        for r in readers {
-            let ee = raw_err.as_ref().map(|e| e.to_shell_system_error());
-            self.run_yield(dispatch_reader_done(r, ee, interp));
+        #[cfg(windows)]
+        {
+            // Before anything is delivered: the next `cat` can start from
+            // inside a delivery.
+            self.state().reached_eof = true;
+            self.deliver_parked();
         }
+        let interp = self.state().interp;
+        for r in self.take_readers() {
+            self.run_yield(dispatch_reader_done(r, None, interp));
+        }
+    }
+
+    /// Completes every listener from inside `start()`, with `err` or with EOF.
+    /// The last completion is returned for the caller's trampoline instead of
+    /// being run here, so `cat`s that complete one after the other from
+    /// `start()` do not nest one `Yield::run` each.
+    fn complete_listeners(&self, err: Option<&sys::Error>) -> Yield {
+        let _keepalive = self.keepalive();
+        let interp = self.state().interp;
+        let mut readers = self.take_readers();
+        let last = readers.pop();
+        let complete = |r: ChildPtr| {
+            let ee = err.map(sys::Error::to_shell_system_error);
+            dispatch_reader_done(r, ee, interp)
+        };
+        for r in readers {
+            self.run_yield(complete(r));
+        }
+        last.map_or(Yield::suspended(), complete)
+    }
+
+    /// The listeners of the read that just finished. Taken out before they are
+    /// notified: a notification can start the next `cat`, which registers for
+    /// a read of its own, and a notified entry left behind would be notified
+    /// again later, by then under a recycled `NodeId`.
+    fn take_readers(&self) -> Readers {
+        let readers = core::mem::take(&mut self.state().readers);
+        // Not on Windows: these callbacks run under the reader's `&mut self`,
+        // and after EOF or an error it reads nothing until `start()`.
+        #[cfg(not(windows))]
+        self.pause();
+        readers
     }
 
     fn run_yield(&self, y: Yield) {
