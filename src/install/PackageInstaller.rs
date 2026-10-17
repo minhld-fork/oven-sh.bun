@@ -218,6 +218,10 @@ fn join_normalized_z<'b>(buf: &'b mut [u8], folder: &[u8], file_path: &[u8]) -> 
     ZStr::from_buf(buf, len)
 }
 
+fn is_link_mode(stat: &bun_sys::Stat) -> bool {
+    bun_sys::kind_from_mode(stat.st_mode as bun_sys::Mode) == bun_sys::EntryKind::SymLink
+}
+
 impl NodeModulesFolder {
     /// Returns the path of `file_path` in this folder, relative to the root `node_modules`, so a
     /// syscall on that directory's fd does not walk the directories above it.
@@ -290,27 +294,24 @@ impl NodeModulesFolder {
         let fits = file_path.len() + self.path.len() * 2 < MAX_PATH_BYTES;
         // `lstatat` takes a junction for a directory.
         #[cfg(windows)]
-        {
+        let stat = {
             let _ = root_node_modules_dir;
             let mut path_buf = bun_paths::path_buffer_pool::get();
             let parts = [self.path.as_slice(), file_path.as_bytes()];
-            fits.then(|| join_z_buf::<platform::Auto>(path_buf.as_mut_slice(), &parts))
-                .and_then(crate::isolated_install::installer::is_link)
-        }
+            let path = fits.then(|| join_z_buf::<platform::Auto>(path_buf.as_mut_slice(), &parts));
+            bun_sys::lstat(path?)
+        };
         #[cfg(not(windows))]
-        {
-            let stat = if fits {
-                let mut path_buf = bun_paths::path_buffer_pool::get();
-                bun_sys::lstatat(
-                    root_node_modules_dir.fd(),
-                    self.path_from_root(path_buf.as_mut_slice(), file_path),
-                )
-            } else {
-                bun_sys::lstatat(&self.open_dir(root_node_modules_dir).ok()?, file_path)
-            };
-            stat.ok()
-                .map(|stat| bun_sys::posix::s_islnk(stat.st_mode as u32))
-        }
+        let stat = if fits {
+            let mut path_buf = bun_paths::path_buffer_pool::get();
+            bun_sys::lstatat(
+                root_node_modules_dir.fd(),
+                self.path_from_root(path_buf.as_mut_slice(), file_path),
+            )
+        } else {
+            bun_sys::lstatat(&self.open_dir(root_node_modules_dir).ok()?, file_path)
+        };
+        Some(is_link_mode(&stat.ok()?))
     }
 
     /// Since the stack size of these functions are rather large, let's not let them be inlined.
@@ -416,10 +417,8 @@ impl NodeModulesFolder {
             if (resolutions.get(package_id as usize))
                 .is_some_and(|resolution| resolution.tag.can_enqueue_install_task())
                 && owner.len() < MAX_PATH_BYTES
-                && crate::isolated_install::installer::is_link(bun_paths::resolve_path::z(
-                    owner,
-                    &mut path_buf,
-                )) == Some(true)
+                && bun_sys::lstat(bun_paths::resolve_path::z(owner, &mut path_buf))
+                    .is_ok_and(|stat| is_link_mode(&stat))
             {
                 return true;
             }
