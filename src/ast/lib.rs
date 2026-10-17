@@ -2506,10 +2506,7 @@ impl Default for ErrorPositionState {
 }
 
 impl ErrorPositionState {
-    /// Consume the codepoints of `contents[from..to]`, updating line/column
-    /// exactly the way `Source::init_error_position` always has (`\r` resets
-    /// the column to 0, `\r\n` counts as a single line break, U+2028/U+2029
-    /// are line breaks). Returns `true` if a line break was crossed.
+    /// Consume the codepoints of `contents[from..to]`. Returns `true` if a line break was crossed.
     fn advance(&mut self, contents: &[u8], from: usize, to: usize) -> bool {
         use bun_core::strings::{CodepointIterator, Cursor};
         let iter_ = CodepointIterator::init(&contents[from..to]);
@@ -2529,7 +2526,7 @@ impl ErrorPositionState {
                 }
                 0x0D => {
                     // '\r'
-                    self.column_number = 0;
+                    self.column_number = 1;
                     self.line_start = from + iter.width as usize + iter.i as usize;
                     self.line_count += 1;
                     crossed_line_break = true;
@@ -3592,6 +3589,24 @@ mod line_column_tracker_tests {
                 bstr::BStr::new(source.contents())
             );
         }
+    }
+
+    #[test]
+    fn error_position_after_a_lone_carriage_return_is_column_1() {
+        let located = |contents: &'static [u8], at: usize| {
+            let source = Source::init_path_string(b"t.css" as &[u8], contents);
+            let range = Range {
+                loc: usize2loc(at),
+                len: 0,
+            };
+            let location = Location::init_or_null(Some(&source), range).unwrap();
+            (location.line, location.column)
+        };
+        // `c` starts line 2 after each kind of line break.
+        assert_eq!(located(b"ab\rcd", 3), (2, 1));
+        assert_eq!(located(b"ab\r\ncd", 4), (2, 1));
+        assert_eq!(located(b"ab\ncd", 3), (2, 1));
+        assert_eq!(located(b"ab\rcd", 4), (2, 2));
     }
 
     #[test]
