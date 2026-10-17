@@ -212,7 +212,7 @@ bitflags::bitflags! {
         const USE_PREAD                = 1 << 8;
         const IS_PAUSED                = 1 << 9;
         const KEEP_ALIVE               = 1 << 10; // default true
-        /// A read failed with a non-retry errno. Set before the bytes read ahead of the failure are delivered, so a pull from inside that delivery cannot read the fd past the error. Never cleared: `start()`, `unpause()` and `from()` keep it, and only a reader from `init()` reads again.
+        /// A read failed with a non-retry errno. Set before the bytes read ahead of the failure are delivered, so a pull from inside that delivery cannot read the fd past the error. `start()`, `unpause()` and `from()` keep it. Only the shell's `IOReader`, which shares one reader between successive commands, clears it so the next command reads the fd again; any other reader reads again only after `init()`.
         const READ_FAILED              = 1 << 11;
     }
 }
@@ -886,7 +886,12 @@ impl PosixBufferedReader {
                 }
                 return;
             }
-            if streaming && !keep_going && !received_hup {
+            // After a hang-up the loop reads on to EOF whatever the parent returned, unless the parent also paused the reader: then the rest stays in the fd for whoever reads it next.
+            // SAFETY: caller contract; borrow ends at `;`.
+            if streaming
+                && !keep_going
+                && (!received_hup || unsafe { (*this).flags.contains(PosixFlags::IS_PAUSED) })
+            {
                 return;
             }
             if file_type != FileType::Pipe {

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isLinux, isWindows, tempDir } from "harness";
 import { exec } from "node:child_process";
 
 test.concurrent("pipe does the right thing", async () => {
@@ -647,6 +647,66 @@ describe.skipIf(isWindows)("pipe backpressure", () => {
     expect(stderr).toBe("");
     expect(stdout).toBe(String(n * chunk.length));
     expect(exitCode).toBe(0);
+  });
+
+  // The writer is gone before the first read and several reads' worth is
+  // queued. After a hang-up the reader reads on to EOF without going back to
+  // the event loop, except when it was stopped: then the rest stays in the pipe
+  // and the next read has to pick it up there.
+  describe.skipIf(!isLinux)("a pipe that hung up with several reads' worth queued", () => {
+    const queued = 1_000_000;
+    // A pipe made large enough for all of it (F_SETPIPE_SZ), filled and closed
+    // before the child exists.
+    const hungUpPipe = `
+import fcntl, os, sys
+r, w = os.pipe()
+fcntl.fcntl(w, 1031, 1 << 20)
+os.write(w, b"x" * int(sys.argv[1]))
+os.close(w)
+os.dup2(r, 0)
+os.execv(sys.argv[2], sys.argv[2:])
+`;
+    async function run(consumer: string) {
+      await using proc = Bun.spawn({
+        cmd: ["python3", "-c", hungUpPipe, String(queued), bunExe(), "-e", consumer],
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+        env: bunEnv,
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return { stdout, stderr, exitCode };
+    }
+
+    test.concurrent("process.stdin: pause() in the first 'data' event, then resume()", async () => {
+      const result = await run(`
+        let bytes = 0, paused = false;
+        process.stdin.on("data", chunk => {
+          bytes += chunk.length;
+          if (paused) return;
+          paused = true;
+          process.stdin.pause();
+          setImmediate(() => setImmediate(() => process.stdin.resume()));
+        });
+        process.stdin.on("end", () => process.stdout.write(String(bytes)));
+      `);
+      expect(result).toEqual({ stdout: String(queued), stderr: "", exitCode: 0 });
+    });
+
+    test.concurrent("Bun.stdin.stream(): no read for a few turns after the first chunk, then to EOF", async () => {
+      const result = await run(`
+        const reader = Bun.stdin.stream().getReader();
+        let total = (await reader.read()).value?.length ?? 0;
+        for (let i = 0; i < 8; i++) await new Promise(resolve => setImmediate(resolve));
+        while (true) {
+          const { value, done } = await reader.read();
+          if (value) total += value.length;
+          if (done) break;
+        }
+        process.stdout.write(String(total));
+      `);
+      expect(result).toEqual({ stdout: String(queued), stderr: "", exitCode: 0 });
+    });
   });
 });
 
