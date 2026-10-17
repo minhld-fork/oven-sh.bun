@@ -1470,6 +1470,17 @@ impl LinkerOptions {
             && self.output_format == Format::Esm
             && self.compile_mode.is_executable()
     }
+
+    /// Whether `--banner` or `--footer`, text the printer never sees, may say what a module's record says too.
+    pub(crate) fn raw_text_may_have_module_syntax(&self) -> bool {
+        [self.banner, self.footer].into_iter().any(|text| {
+            // A piece that does not parse on its own may be half of a pair around the chunk.
+            !text.is_empty()
+                && bun_js_parser::parse::parse_entry::parse_only_text(text, true, false, |parsed| {
+                    parsed.has_module_syntax()
+                }) != Some(false)
+        })
+    }
 }
 
 impl Default for LinkerOptions {

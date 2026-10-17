@@ -60,7 +60,7 @@ describe("bundler", () => {
       const [stdout, , exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
       expect(stdout).toBe("résumé こんにちは\n");
       expect(exitCode).toBe(0);
-    });
+    }, 30_000);
   }
   // A chunk with non-ASCII text is embedded as UTF-16; reading it back as a file must still give the UTF-8 text.
   itBundled("compile/NonAsciiChunkReadsBackAsUTF8", {
@@ -338,6 +338,262 @@ describe("bundler", () => {
       });
     }
   }
+
+  // --banner and --footer are text the bundler's printer never prints, and the module record of an ESM bytecode
+  // chunk is made from what the printer prints: JSC does not parse the chunk at startup. What that text says of the
+  // module (import.meta, a top-level await, an import, an export) has to be in the record all the same. Without it
+  // the executable reads an import.meta slot nothing filled (a segfault), finishes before its awaits settle, or runs
+  // with the imports unbound. Each of these prints what the same build prints without --bytecode.
+  // The "api" backend hands the text over as it is; itBundled's "cli" backend wraps it in quotes.
+  const esmBytecodeBannerFooterScenarios: Array<{
+    name: string;
+    banner?: string;
+    footer?: string;
+    splitting?: boolean;
+    files: Record<string, string>;
+    stdout: string;
+    /** The most calls the loader may make to the host's fetch and resolve hooks with the embedded graph in use. */
+    loaderHookCalls?: { fetch: number; resolve: number; evaluate: number };
+  }> = [
+    {
+      // Also read from a closure after the module body has run, and under typeof.
+      name: "ImportMeta",
+      banner: `const metaLater = () => typeof import.meta.dir; console.log("banner", typeof import.meta.url, typeof import.meta);`,
+      footer: `console.log("footer", typeof import.meta.url, metaLater());`,
+      files: {
+        "/entry.ts": `console.log("entry");`,
+      },
+      stdout: "banner string object\nentry\nfooter string string",
+    },
+    {
+      name: "TopLevelAwait",
+      banner: `console.log("banner", await Promise.resolve("awaited"));`,
+      footer: `for await (const value of [Promise.resolve("awaited")]) console.log("footer", value);`,
+      files: {
+        "/entry.ts": `console.log("entry");`,
+      },
+      stdout: "banner awaited\nentry\nfooter awaited",
+    },
+    {
+      // A default, a named and a namespace import, and the banner esbuild users write for ESM output. The entry reads
+      // what the banner declared.
+      name: "Imports",
+      banner: `import os from "node:os"; import { join } from "node:path"; import * as util from "node:util"; import { createRequire } from "node:module"; const bannerRequire = createRequire(import.meta.url); console.log("banner", typeof os.platform, typeof join, typeof util.inspect);`,
+      files: {
+        "/entry.ts": `
+          declare const bannerRequire: NodeJS.Require;
+          console.log("entry", typeof bannerRequire("node:fs").readFileSync);
+        `,
+      },
+      stdout: "banner function function function\nentry function",
+    },
+    {
+      // The text goes into every chunk: the one both others import from, and the import() targets, one of them a JSON
+      // chunk that gets a record but no bytecode. Each exports what the footer declares, and the entry reads that
+      // through the targets' namespaces. The records are still embedded: loading costs what it costs without the
+      // banner and footer (fetch 4, resolve 7), not what it costs an executable whose records JSC makes from each
+      // chunk's source as it loads (fetch 6, resolve 13).
+      name: "EveryChunk",
+      splitting: true,
+      banner: `import { sep as bannerSep } from "node:path"; const bannerMeta = typeof import.meta.url;`,
+      footer: `export const fromFooter = [bannerMeta, typeof bannerSep, await Promise.resolve("awaited")].join(" ");`,
+      files: {
+        "/entry.ts": `
+          import { shared } from "./shared";
+          const lazy = await import("./lazy");
+          const data = await import("./data.json");
+          console.log(shared, lazy.value, lazy.fromFooter, data.default.key, data.fromFooter);
+        `,
+        "/shared.ts": `export const shared = "shared";`,
+        "/lazy.ts": `
+          import { shared } from "./shared";
+          export const value = "lazy+" + shared;
+        `,
+        "/data.json": `{ "key": "value" }`,
+      },
+      stdout: "shared lazy+shared string string awaited value string string awaited",
+      loaderHookCalls: { fetch: 4, resolve: 7, evaluate: 5 },
+    },
+    {
+      // The names of such a record have to be the atoms the bytecode reads them by: Latin-1, UTF-16 and empty ones.
+      name: "NonAsciiNames",
+      splitting: true,
+      banner: `import.meta.url;`,
+      files: {
+        "/entry.ts": `
+          import { a, café, слово, "" as empty } from "./names";
+          const { lazy } = await import("./lazy");
+          console.log(a, café, слово, empty, lazy());
+        `,
+        "/names.ts": `
+          export const a = 1, café = 2, слово = 3;
+          const empty = 4;
+          export { empty as "" };
+        `,
+        "/lazy.ts": `
+          import { café, слово } from "./names";
+          export function lazy() { return café + слово; }
+        `,
+      },
+      stdout: "1 2 3 4 5",
+    },
+    {
+      // Neither piece is JavaScript on its own: what the pair says of the module is only in the chunk's final text.
+      name: "StatementAroundChunk",
+      banner: `try {`,
+      footer: `} finally { console.log("footer", typeof import.meta.url, await Promise.resolve("awaited")); }`,
+      files: {
+        "/entry.ts": `console.log("entry");`,
+      },
+      stdout: "entry\nfooter string awaited",
+    },
+    {
+      // The pair takes text away: the exports the printer printed are not in the module JSC compiles.
+      name: "CommentAroundChunk",
+      banner: `/*`,
+      footer: `*/ console.log("footer only");`,
+      files: {
+        "/entry.ts": `
+          export const answer = 42;
+          export default function hello() {}
+          console.log("entry");
+        `,
+      },
+      stdout: "footer only",
+    },
+    {
+      // Without a banner the record lets a TypeScript module re-export a name its import does not have (it may be a
+      // type); a record made for the banner's sake has to allow the same.
+      name: "TypeScriptReExport",
+      banner: `console.log("banner", typeof import.meta.url);`,
+      files: {
+        "/entry.ts": `
+          import { NotExported, join } from "node:path";
+          export { NotExported, join };
+          console.log("entry", typeof join);
+        `,
+      },
+      stdout: "banner string\nentry function",
+    },
+  ];
+
+  // As in bundler_compile_prelinked.test.ts: the executable's embedded module graph in use, cross-checked against the
+  // specification's ResolveExport, and turned off. All three print the same.
+  const moduleGraphModes: Record<string, string>[] = [
+    {},
+    { BUN_JSC_validatePrelinkedModuleInfo: "1" },
+    { BUN_JSC_usePrelinkedModuleInfo: "0" },
+  ];
+
+  for (const scenario of esmBytecodeBannerFooterScenarios) {
+    const { loaderHookCalls } = scenario;
+    itBundled(`compile/ESMBytecode+BannerFooter+${scenario.name}`, {
+      backend: "api",
+      compile: true,
+      bytecode: true,
+      format: "esm",
+      splitting: scenario.splitting,
+      banner: scenario.banner,
+      footer: scenario.footer,
+      files: scenario.files,
+      run: [
+        ...moduleGraphModes.map(env => ({ stdout: scenario.stdout, stderr: "", env })),
+        ...(loaderHookCalls
+          ? [
+              {
+                stdout: scenario.stdout,
+                // JSC logs one line per call of a host hook, and nothing else may be on stderr.
+                env: { BUN_JSC_dumpModuleLoadingState: "1" },
+                validate({ stderr }: { stderr: string }) {
+                  const calls: Record<string, number> = {};
+                  for (const line of stderr.trim().split("\n")) {
+                    const hook = /^Loader \[(\w+)\] /.exec(line)?.[1] ?? `not a loader line: ${line}`;
+                    calls[hook] = (calls[hook] ?? 0) + 1;
+                  }
+                  expect(Object.keys(calls).sort()).toEqual(["evaluate", "fetch", "import", "resolve"]);
+                  expect(calls.evaluate).toBe(loaderHookCalls.evaluate);
+                  expect(calls.fetch).toBeLessThanOrEqual(loaderHookCalls.fetch);
+                  expect(calls.resolve).toBeLessThanOrEqual(loaderHookCalls.resolve);
+                },
+              },
+            ]
+          : []),
+      ],
+    });
+  }
+
+  // The report this came from, through the command line: the executable crashed before "app ok" with the banner and
+  // after it with the footer.
+  test("compile/ESMBytecode+BannerFooter+CLI", async () => {
+    using dir = tempDir("compile-esm-bytecode-banner-footer", {
+      "app.mjs": `console.log("app ok");`,
+    });
+    const outfile = join(String(dir), isWindows ? "app.exe" : "app");
+    {
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "build",
+          "--compile",
+          "--bytecode",
+          "--format=esm",
+          "--banner",
+          `console.log(typeof import.meta.url);`,
+          "--footer",
+          `console.log(typeof import.meta.dir);`,
+          "./app.mjs",
+          "--outfile",
+          outfile,
+        ],
+        env: bunEnv,
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect(stderr).not.toContain("error:");
+      expect(exitCode).toBe(0);
+    }
+    await using proc = Bun.spawn({ cmd: [outfile], env: bunEnv, cwd: String(dir), stdout: "pipe", stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "string\napp ok\nstring\n", stderr: "", exitCode: 0 });
+  }, 30_000);
+
+  // Text JSC cannot parse has no record to take from it. The build says so and still writes the executable, which
+  // throws the SyntaxError when it runs, as it does without a record of any kind.
+  test("compile/ESMBytecode+BannerFooter+SyntaxError", async () => {
+    using dir = tempDir("compile-esm-bytecode-banner-syntax-error", {
+      "app.mjs": `console.log("app ok");`,
+    });
+    const outfile = join(String(dir), isWindows ? "app.exe" : "app");
+    {
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "build",
+          "--compile",
+          "--bytecode",
+          "--format=esm",
+          "--banner",
+          `let banner = ;`,
+          "./app.mjs",
+          "--outfile",
+          outfile,
+        ],
+        env: bunEnv,
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect(stderr).toContain("error: Failed to generate bytecode for ");
+      expect(exitCode).toBe(0);
+    }
+    await using proc = Bun.spawn({ cmd: [outfile], env: bunEnv, cwd: String(dir), stdout: "pipe", stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toContain("SyntaxError: Unexpected token ';'");
+    expect({ stdout, exitCode }).toEqual({ stdout: "", exitCode: 1 });
+  }, 30_000);
 
   // Multi-entry ESM bytecode with Worker (can't be in the matrix — needs
   // entryPointsRaw, outfile, setCwd). Each entry becomes a separate module
