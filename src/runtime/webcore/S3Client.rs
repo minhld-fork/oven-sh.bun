@@ -578,6 +578,44 @@ impl S3Client {
             .unlink(store, &global.js_thread_of_caller(callframe), options)
     }
 
+    #[bun_jsc::host_fn(method)]
+    pub(crate) fn bucket_exists(
+        ptr: &Self,
+        global: &JSGlobalObject,
+        callframe: &CallFrame,
+    ) -> JsResult<JSValue> {
+        let args = callframe.arguments_as_array::<1>();
+        let credentials = bucket_credentials(global, &ptr.credentials, args[0])?;
+        BucketTask::exists(&global.js_thread_of_caller(callframe), &credentials)
+    }
+
+    #[bun_jsc::host_fn(method)]
+    pub(crate) fn create_bucket(
+        ptr: &Self,
+        global: &JSGlobalObject,
+        callframe: &CallFrame,
+    ) -> JsResult<JSValue> {
+        let args = callframe.arguments_as_array::<2>();
+        let credentials = bucket_credentials(global, &ptr.credentials, args[0])?;
+        let options = CreateBucketOptions::from_js(global, opt_js(args[1]), ptr.acl)?;
+        BucketTask::create(
+            &global.js_thread_of_caller(callframe),
+            &credentials,
+            &options,
+        )
+    }
+
+    #[bun_jsc::host_fn(method)]
+    pub(crate) fn delete_bucket(
+        ptr: &Self,
+        global: &JSGlobalObject,
+        callframe: &CallFrame,
+    ) -> JsResult<JSValue> {
+        let args = callframe.arguments_as_array::<1>();
+        let credentials = bucket_credentials(global, &ptr.credentials, args[0])?;
+        BucketTask::delete(&global.js_thread_of_caller(callframe), &credentials)
+    }
+
     // ── Static methods ────────────────────────────────────────────────────
     // Codegen (`generated_classes.rs`) emits `S3ClientClass__static*` extern
     // wrappers that call these as `S3Client::static_*(global, callframe)`,
@@ -632,6 +670,67 @@ impl S3Client {
         S3File::stat(global, callframe)
     }
 
+    /// The credentials of a static bucket operation: the environment, then the
+    /// `S3Options` argument on top, as `S3Client.list(null, options)` reads them.
+    fn static_bucket_credentials(
+        global: &JSGlobalObject,
+        name: JSValue,
+        options: Option<JSValue>,
+    ) -> JsResult<(S3Credentials, bun_s3_signing::S3CredentialsWithOptions)> {
+        let env_creds = crate::webcore::fetch::s3_credentials_from_env(
+            global
+                .bun_vm()
+                .as_mut()
+                .transpiler
+                .env_mut()
+                .get_s3_credentials(),
+        );
+        let aws_options = <S3Credentials as S3CredentialsExt>::get_credentials_with_options(
+            &env_creds,
+            MultiPartUploadOptions::default(),
+            options,
+            None,
+            None,
+            false,
+            global,
+        )?;
+        let credentials = bucket_credentials(global, &aws_options.credentials, name)?;
+        Ok((credentials, aws_options))
+    }
+
+    pub(crate) fn static_bucket_exists(
+        global: &JSGlobalObject,
+        callframe: &CallFrame,
+    ) -> JsResult<JSValue> {
+        let args = callframe.arguments_as_array::<2>();
+        let (credentials, _) = Self::static_bucket_credentials(global, args[0], opt_js(args[1]))?;
+        BucketTask::exists(&global.js_thread_of_caller(callframe), &credentials)
+    }
+
+    pub(crate) fn static_create_bucket(
+        global: &JSGlobalObject,
+        callframe: &CallFrame,
+    ) -> JsResult<JSValue> {
+        let args = callframe.arguments_as_array::<3>();
+        let (credentials, aws_options) =
+            Self::static_bucket_credentials(global, args[0], opt_js(args[2]))?;
+        let options = CreateBucketOptions::from_js(global, opt_js(args[1]), aws_options.acl)?;
+        BucketTask::create(
+            &global.js_thread_of_caller(callframe),
+            &credentials,
+            &options,
+        )
+    }
+
+    pub(crate) fn static_delete_bucket(
+        global: &JSGlobalObject,
+        callframe: &CallFrame,
+    ) -> JsResult<JSValue> {
+        let args = callframe.arguments_as_array::<2>();
+        let (credentials, _) = Self::static_bucket_credentials(global, args[0], opt_js(args[1]))?;
+        BucketTask::delete(&global.js_thread_of_caller(callframe), &credentials)
+    }
+
     pub(crate) fn static_list_objects(
         global: &JSGlobalObject,
         callframe: &CallFrame,
@@ -665,6 +764,224 @@ impl S3Client {
             object_keys,
             options,
         )
+    }
+}
+
+/// The credentials of a bucket operation: `base` with its bucket replaced by
+/// `name` when `name` is a string. Anything else keeps the configured bucket.
+fn bucket_credentials(
+    global: &JSGlobalObject,
+    base: &S3Credentials,
+    name: JSValue,
+) -> JsResult<S3Credentials> {
+    let mut credentials = base.clone();
+    if name.is_empty_or_undefined_or_null() {
+        return Ok(credentials);
+    }
+    if !name.is_string() {
+        return Err(global.throw_invalid_argument_type_value(b"name", b"string", name));
+    }
+    let name = name.to_utf8(global)?;
+    if !name.is_empty() {
+        credentials.bucket = name.into_vec().into_boxed_slice();
+    }
+    Ok(credentials)
+}
+
+/// The options of `createBucket`. `region` is the `LocationConstraint` of the
+/// new bucket. It does not change the region the request is signed for: the
+/// `us-east-1` endpoint creates a bucket in any region.
+struct CreateBucketOptions {
+    region: Option<bun_core::Utf8Bytes<'static>>,
+    acl: Option<ACL>,
+    object_lock_enabled: bool,
+}
+
+impl CreateBucketOptions {
+    fn from_js(
+        global: &JSGlobalObject,
+        options: Option<JSValue>,
+        default_acl: Option<ACL>,
+    ) -> JsResult<Self> {
+        let mut this = Self {
+            region: None,
+            acl: default_acl,
+            object_lock_enabled: false,
+        };
+        let Some(opts) = options else {
+            return Ok(this);
+        };
+        if !opts.is_object() {
+            return Err(global.throw_invalid_argument_type_value(b"options", b"object", opts));
+        }
+        if let Some(region) = crate::webcore::s3::credentials_jsc::get_truthy_string_utf8(
+            opts, global, b"region", true,
+        )? {
+            // The value goes into an XML document and a request to a host the
+            // caller chose. AWS region names are `[a-z0-9-]` (plus `EU`).
+            if !region
+                .iter()
+                .all(|&c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_' || c == b'.')
+            {
+                return Err(global.throw_invalid_arguments(format_args!(
+                    "region must contain only letters, digits, '-', '_' and '.'"
+                )));
+            }
+            this.region = Some(region);
+        }
+        if let Some(acl) = opts.get_optional_enum_from_map(
+            global,
+            "acl",
+            &ACL::MAP,
+            crate::webcore::s3::credentials_jsc::ACL_ONE_OF,
+        )? {
+            this.acl = Some(acl);
+        }
+        if let Some(enabled) = opts.get_boolean_strict(global, "objectLockEnabled")? {
+            this.object_lock_enabled = enabled;
+        }
+        Ok(this)
+    }
+}
+
+/// One in-flight bucket operation: the promise it settles and the bucket name
+/// its error names. Freed in the callback, as `S3BlobStatTask` is.
+struct BucketTask {
+    promise: bun_jsc::JSPromiseStrong,
+    global: bun_ptr::BackRef<JSGlobalObject>,
+    bucket: Box<[u8]>,
+}
+
+impl BucketTask {
+    fn new(cx: &bun_jsc::JsThread<'_>, credentials: &S3Credentials) -> *mut Self {
+        bun_core::heap::into_raw(Box::new(Self {
+            promise: bun_jsc::JSPromiseStrong::init(cx.global()),
+            global: bun_ptr::BackRef::new(cx.global()),
+            bucket: credentials.bucket.clone(),
+        }))
+    }
+
+    /// # Safety
+    /// `this` is the pointer `new` returned, reclaimed exactly once.
+    unsafe fn take(this: *mut core::ffi::c_void) -> Box<Self> {
+        // SAFETY: fn contract.
+        unsafe { bun_core::heap::take(this.cast::<Self>()) }
+    }
+
+    fn reject(
+        mut self: Box<Self>,
+        err: &crate::webcore::s3::client::error_jsc::S3Error,
+    ) -> JsResult<()> {
+        let global_ref = self.global;
+        let global = global_ref.get();
+        let value = crate::webcore::s3::client::error_jsc::s3_error_to_js_with_async_stack(
+            err,
+            global,
+            Some(&self.bucket),
+            self.promise.get(),
+        );
+        self.promise.reject(global, Ok(value))
+    }
+
+    fn on_exists(
+        result: crate::webcore::s3::client::S3StatResult,
+        this: *mut core::ffi::c_void,
+    ) -> JsResult<()> {
+        // SAFETY: `this` comes from `BucketTask::new` in `exists`.
+        let mut this = unsafe { Self::take(this) };
+        let global_ref = this.global;
+        let global = global_ref.get();
+        match result {
+            // A body-less 404 is reported as `NoSuchKey`. The answer here is
+            // `false`, so the code never shows.
+            crate::webcore::s3::client::S3StatResult::NotFound(_) => {
+                this.promise.resolve(global, JSValue::FALSE)
+            }
+            crate::webcore::s3::client::S3StatResult::Success(_) => {
+                this.promise.resolve(global, JSValue::TRUE)
+            }
+            crate::webcore::s3::client::S3StatResult::Failure(err) => this.reject(&err),
+        }
+    }
+
+    fn on_created(
+        result: crate::webcore::s3::client::S3UploadResult,
+        this: *mut core::ffi::c_void,
+    ) -> JsResult<()> {
+        // SAFETY: `this` comes from `BucketTask::new` in `create`.
+        let mut this = unsafe { Self::take(this) };
+        let global_ref = this.global;
+        let global = global_ref.get();
+        match result {
+            crate::webcore::s3::client::S3UploadResult::Success => {
+                this.promise.resolve(global, JSValue::UNDEFINED)
+            }
+            crate::webcore::s3::client::S3UploadResult::Failure(err) => this.reject(&err),
+        }
+    }
+
+    fn on_deleted(
+        result: crate::webcore::s3::client::S3DeleteResult,
+        this: *mut core::ffi::c_void,
+    ) -> JsResult<()> {
+        // SAFETY: `this` comes from `BucketTask::new` in `delete`.
+        let mut this = unsafe { Self::take(this) };
+        let global_ref = this.global;
+        let global = global_ref.get();
+        match result {
+            crate::webcore::s3::client::S3DeleteResult::Success => {
+                this.promise.resolve(global, JSValue::UNDEFINED)
+            }
+            crate::webcore::s3::client::S3DeleteResult::NotFound(err)
+            | crate::webcore::s3::client::S3DeleteResult::Failure(err) => this.reject(&err),
+        }
+    }
+
+    fn exists(cx: &bun_jsc::JsThread<'_>, credentials: &S3Credentials) -> JsResult<JSValue> {
+        let this = Self::new(cx, credentials);
+        // SAFETY: `this` is a freshly leaked Box; sole pointer until handed to
+        // the callback below.
+        let promise = unsafe { (*this).promise.value() };
+        crate::webcore::s3::client::head_bucket(
+            credentials,
+            cx.context(),
+            Self::on_exists,
+            this.cast::<core::ffi::c_void>(),
+        )?;
+        Ok(promise)
+    }
+
+    fn create(
+        cx: &bun_jsc::JsThread<'_>,
+        credentials: &S3Credentials,
+        options: &CreateBucketOptions,
+    ) -> JsResult<JSValue> {
+        let this = Self::new(cx, credentials);
+        // SAFETY: as in `exists`.
+        let promise = unsafe { (*this).promise.value() };
+        crate::webcore::s3::client::create_bucket(
+            credentials,
+            cx.context(),
+            options.region.as_deref(),
+            options.acl,
+            options.object_lock_enabled,
+            Self::on_created,
+            this.cast::<core::ffi::c_void>(),
+        )?;
+        Ok(promise)
+    }
+
+    fn delete(cx: &bun_jsc::JsThread<'_>, credentials: &S3Credentials) -> JsResult<JSValue> {
+        let this = Self::new(cx, credentials);
+        // SAFETY: as in `exists`.
+        let promise = unsafe { (*this).promise.value() };
+        crate::webcore::s3::client::delete_bucket(
+            credentials,
+            cx.context(),
+            Self::on_deleted,
+            this.cast::<core::ffi::c_void>(),
+        )?;
+        Ok(promise)
     }
 }
 

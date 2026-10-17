@@ -808,6 +808,25 @@ declare module "bun" {
     stat(): Promise<S3Stats>;
   }
 
+  /**
+   * Options for {@link S3Client.createBucket}.
+   */
+  interface S3CreateBucketOptions {
+    /**
+     * The region of the new bucket, sent as the `LocationConstraint` of the
+     * request. It does not change the region the request is signed for.
+     *
+     * Without it, the bucket is created in the region of the endpoint. AWS
+     * rejects `us-east-1` as a `LocationConstraint`: leave it out for that
+     * region.
+     */
+    region?: string;
+    /** The canned ACL of the new bucket. Defaults to the `acl` of the client. */
+    acl?: S3Options["acl"];
+    /** Enables S3 Object Lock (and with it versioning) on the new bucket. */
+    objectLockEnabled?: boolean;
+  }
+
   interface S3ListObjectsOptions {
     /** Limits the response to keys that begin with the specified prefix. */
     prefix?: string;
@@ -1475,6 +1494,106 @@ declare module "bun" {
       input?: S3ListObjectsOptions | null,
       options?: Pick<S3Options, "accessKeyId" | "secretAccessKey" | "sessionToken" | "region" | "bucket" | "endpoint">,
     ): Promise<S3ListObjectsResponse>;
+
+    /**
+     * Checks whether a bucket exists (`HeadBucket`).
+     *
+     * @param name The bucket name. Defaults to the bucket of the client.
+     * @returns A promise that resolves to `true` when the bucket exists and `false` when it does not.
+     * It rejects on any other answer, for example `403` when the bucket belongs to another account.
+     *
+     * @example
+     * ```ts
+     * if (!(await client.bucketExists("tenant-42"))) {
+     *   await client.createBucket("tenant-42");
+     * }
+     * ```
+     */
+    bucketExists(name?: string): Promise<boolean>;
+
+    /**
+     * Checks whether a bucket exists (`HeadBucket`).
+     *
+     * @param name The bucket name. Defaults to the bucket of `options`.
+     * @param options S3 credentials and configuration options
+     * @returns A promise that resolves to `true` when the bucket exists and `false` when it does not.
+     *
+     * @example
+     * ```ts
+     * const exists = await S3Client.bucketExists("tenant-42", credentials);
+     * ```
+     */
+    static bucketExists(
+      name?: string,
+      options?: Pick<S3Options, "accessKeyId" | "secretAccessKey" | "sessionToken" | "region" | "bucket" | "endpoint">,
+    ): Promise<boolean>;
+
+    /**
+     * Creates a bucket (`CreateBucket`).
+     *
+     * @param name The bucket name. Defaults to the bucket of the client.
+     * @param options The region, ACL and object lock setting of the new bucket
+     * @returns A promise that resolves when the bucket exists.
+     * It rejects with an error whose `code` is the S3 error code, for example `BucketAlreadyExists`.
+     *
+     * @example
+     * ```ts
+     * await client.createBucket("tenant-42");
+     * await client.createBucket("tenant-42-eu", { region: "eu-west-1" });
+     * ```
+     */
+    createBucket(name?: string, options?: S3CreateBucketOptions): Promise<void>;
+
+    /**
+     * Creates a bucket (`CreateBucket`).
+     *
+     * @param name The bucket name. Defaults to the bucket of `credentials`.
+     * @param options The region, ACL and object lock setting of the new bucket
+     * @param credentials S3 credentials and configuration options
+     *
+     * @example
+     * ```ts
+     * await S3Client.createBucket("tenant-42", { region: "eu-west-1" }, credentials);
+     * ```
+     */
+    static createBucket(
+      name?: string,
+      options?: S3CreateBucketOptions | null,
+      credentials?: Pick<
+        S3Options,
+        "accessKeyId" | "secretAccessKey" | "sessionToken" | "region" | "bucket" | "endpoint"
+      >,
+    ): Promise<void>;
+
+    /**
+     * Deletes an empty bucket (`DeleteBucket`).
+     *
+     * @param name The bucket name. Defaults to the bucket of the client.
+     * @returns A promise that resolves when the bucket is gone.
+     * It rejects with an error whose `code` is the S3 error code, for example `BucketNotEmpty` or `NoSuchBucket`.
+     *
+     * @example
+     * ```ts
+     * await client.deleteBucket("tenant-42");
+     * ```
+     */
+    deleteBucket(name?: string): Promise<void>;
+
+    /**
+     * Deletes an empty bucket (`DeleteBucket`).
+     *
+     * @param name The bucket name. Defaults to the bucket of `options`.
+     * @param options S3 credentials and configuration options
+     *
+     * @example
+     * ```ts
+     * await S3Client.deleteBucket("tenant-42", credentials);
+     * ```
+     */
+    static deleteBucket(
+      name?: string,
+      options?: Pick<S3Options, "accessKeyId" | "secretAccessKey" | "sessionToken" | "region" | "bucket" | "endpoint">,
+    ): Promise<void>;
   }
 
   /**

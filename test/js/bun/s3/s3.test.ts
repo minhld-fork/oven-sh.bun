@@ -1513,6 +1513,101 @@ describe("s3-server", () => {
       }
     }
   });
+
+  describe.concurrent("bucket operations", () => {
+    const { service: _, ...options } = localCredentials;
+    const client = S3(options);
+    const code = (promise: Promise<unknown>) =>
+      promise.then(
+        () => "resolved",
+        e => e.code,
+      );
+
+    it("bucketExists answers true for the configured bucket and false for a missing one", async () => {
+      expect(await client.bucketExists()).toBe(true);
+      expect(await client.bucketExists(`missing-${randomUUIDv7()}`)).toBe(false);
+      expect(await S3Client.bucketExists("buntest", options)).toBe(true);
+    });
+
+    it("createBucket, then the bucket exists, then deleteBucket", async () => {
+      const name = `bucket-${randomUUIDv7()}`;
+      expect(await client.bucketExists(name)).toBe(false);
+      expect(await client.createBucket(name)).toBeUndefined();
+      expect(await client.bucketExists(name)).toBe(true);
+      expect(await client.deleteBucket(name)).toBeUndefined();
+      expect(await client.bucketExists(name)).toBe(false);
+    });
+
+    it("the name defaults to the bucket of the options", async () => {
+      const name = `bucket-${randomUUIDv7()}`;
+      const other = S3({ ...options, bucket: name });
+      await other.createBucket();
+      expect(await client.bucketExists(name)).toBe(true);
+      await S3Client.deleteBucket(undefined, { ...options, bucket: name });
+      expect(await client.bucketExists(name)).toBe(false);
+    });
+
+    it("createBucket sends the region as LocationConstraint without a change of the signing region", async () => {
+      // The server is in us-east-1. S3 refuses that value as a LocationConstraint.
+      expect(await code(client.createBucket(`bucket-${randomUUIDv7()}`, { region: "us-east-1" }))).toBe(
+        "InvalidLocationConstraint",
+      );
+      // The us-east-1 endpoint creates a bucket in another region. A second
+      // create of a bucket outside us-east-1 is the error that proves it.
+      const name = `bucket-${randomUUIDv7()}`;
+      await client.createBucket(name, { region: "us-west-2" });
+      expect(await code(client.createBucket(name, { region: "us-west-2" }))).toBe("BucketAlreadyOwnedByYou");
+      expect(await code(S3Client.createBucket(name, { region: "us-west-2" }, options))).toBe("BucketAlreadyOwnedByYou");
+    });
+
+    it("createBucket signs the acl and object lock headers", async () => {
+      // The server refuses a request with an unsigned x-amz-* header.
+      const name = `bucket-${randomUUIDv7()}`;
+      await client.createBucket(name, { acl: "private", objectLockEnabled: true });
+      expect(await client.bucketExists(name)).toBe(true);
+      await client.deleteBucket(name);
+      expect(() => client.createBucket(name, { acl: "nope" as any })).toThrow(/acl must be one of/);
+      expect(() => client.createBucket(name, { objectLockEnabled: "yes" as any })).toThrow(TypeError);
+      expect(() => client.createBucket(name, { region: "<us-east-1>" })).toThrow(TypeError);
+    });
+
+    it("deleteBucket rejects with the S3 error code", async () => {
+      const name = `bucket-${randomUUIDv7()}`;
+      await client.createBucket(name);
+      await client.write("a.txt", "a", { bucket: name });
+      const error = await client.deleteBucket(name).then(
+        () => null,
+        e => e,
+      );
+      expect(error.code).toBe("BucketNotEmpty");
+      expect(error.path).toBe(name);
+      await client.unlink("a.txt", { bucket: name });
+      await client.deleteBucket(name);
+      expect(await code(client.deleteBucket(name))).toBe("NoSuchBucket");
+      expect(await code(S3Client.deleteBucket(name, options))).toBe("NoSuchBucket");
+    });
+
+    it("a bucket name with a slash never reaches the server", async () => {
+      let requests = 0;
+      using server = Bun.serve({
+        port: 0,
+        fetch() {
+          requests++;
+          return new Response(null, { status: 200 });
+        },
+      });
+      const client = S3({ ...options, endpoint: server.url.href });
+      expect(await code(client.bucketExists("a/b"))).toBe("ERR_S3_INVALID_PATH");
+      expect(await code(client.createBucket("a\\b"))).toBe("ERR_S3_INVALID_PATH");
+      expect(await code(client.deleteBucket("a/b"))).toBe("ERR_S3_INVALID_PATH");
+      expect(await code(client.list(null, { bucket: "a/b" }))).toBe("ERR_S3_INVALID_PATH");
+      expect(await code(S3({ ...options, bucket: undefined, endpoint: server.url.href }).bucketExists())).toBe(
+        "ERR_S3_INVALID_PATH",
+      );
+      expect(() => client.bucketExists(5 as any)).toThrow(TypeError);
+      expect(requests).toBe(0);
+    });
+  });
 });
 
 describe.concurrent("s3 missing credentials", () => {

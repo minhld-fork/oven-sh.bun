@@ -554,6 +554,35 @@ const exists = await client.exists("my-file.txt");
 // const exists = await client.file("my-file.txt").exists();
 ```
 
+### Bucket operations
+
+To create, check, or delete a bucket, call `createBucket`, `bucketExists`, or `deleteBucket` on the `S3Client` instance. The bucket name defaults to the `bucket` of the client.
+
+```ts s3.ts icon="/icons/typescript.svg" highlight={7, 9, 12, 16}
+const client = new Bun.S3Client({
+  accessKeyId: "your-access-key",
+  secretAccessKey: "your-secret-key",
+  // endpoint: "http://localhost:9000", // MinIO
+});
+
+if (!(await client.bucketExists("tenant-42"))) {
+  // The bucket lands in the region of the endpoint.
+  await client.createBucket("tenant-42");
+
+  // The region of the new bucket, sent as the LocationConstraint.
+  await client.createBucket("tenant-42-eu", { region: "eu-west-1", acl: "private", objectLockEnabled: true });
+}
+
+// Rejects with code "BucketNotEmpty" when the bucket still has objects.
+await client.deleteBucket("tenant-42");
+```
+
+`bucketExists` resolves to `true` on success and `false` when the bucket does not exist. It rejects on any other answer, for example `403` when the bucket belongs to another account.
+
+`createBucket` does not infer the `LocationConstraint` from the `region` of the client. Pass `region` in the options when the endpoint is region-specific and the region is not `us-east-1`. With a `virtualHostedStyle` endpoint, the bucket is part of the hostname, so the `name` argument is ignored.
+
+The static forms take the credentials as the last argument: `S3Client.bucketExists(name, credentials)`, `S3Client.createBucket(name, options, credentials)`, and `S3Client.deleteBucket(name, credentials)`.
+
 ## `S3File`
 
 Calling `file()` on an `S3Client` instance, or `s3.file()`, returns an `S3File`. Like `Bun.file()`, `S3File` instances are lazy: they don't refer to something that necessarily exists at the time of creation. That's why all the methods that don't involve network requests are fully synchronous.
