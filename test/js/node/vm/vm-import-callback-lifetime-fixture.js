@@ -1,5 +1,5 @@
-// Scenarios for vm-script-fetcher-leak.test.ts; prints one JSON line. Also runs on
-// node --expose-gc --experimental-vm-modules --no-compilation-cache.
+// Scenarios for vm-script-fetcher-leak.test.ts and vm-module-graph-evaluation-bun.test.ts; prints one JSON line.
+// Also runs on node --expose-gc --experimental-vm-modules --no-compilation-cache.
 const vm = require("node:vm");
 const { setImmediate: tick } = require("node:timers/promises");
 

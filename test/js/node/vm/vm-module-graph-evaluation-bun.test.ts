@@ -6,7 +6,8 @@
 // In Bun the run that was cut short gives its error to every module that it stopped.
 import { heapStats } from "bun:jsc";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, expectMaxObjectTypeCount, isASAN, isDebug, isWindows } from "harness";
+import { bunEnv, bunExe, bunRun, expectMaxObjectTypeCount, isASAN, isDebug, isWindows } from "harness";
+import { join } from "node:path";
 import vm from "node:vm";
 
 type Module = vm.SourceTextModule | vm.SyntheticModule;
@@ -58,10 +59,11 @@ const afterEvaluate = { microtaskMode: "afterEvaluate" };
 // `marker`, so it tries until it has one.
 const timeout = 10;
 async function untilReached<T extends { g: ReturnType<typeof graph> }>(marker: string, scenario: () => Promise<T>) {
-  for (;;) {
+  for (let attempt = 0; attempt < 100; attempt++) {
     const result = await scenario();
     if (result.g.log.includes(marker)) return result;
   }
+  throw new Error(`no run reached ${JSON.stringify(marker)}`);
 }
 
 async function runProgram(program: string) {
@@ -205,7 +207,8 @@ describe("a timeout stops module code", () => {
       });
       await g.link();
       await g.link("c");
-      await g.modules.a.evaluate();
+      // With a timeout: a runtime that does not defer b runs its loop here.
+      await g.modules.a.evaluate({ timeout: 1000 });
       return { g, thrown: thrownBy(() => vm.runInContext("read()", g.context, { timeout })) };
     });
     expect(thrown.code).toBe("ERR_SCRIPT_EXECUTION_TIMEOUT");
@@ -983,5 +986,22 @@ describe("node:vm module lifetime", () => {
 
     await expectMaxObjectTypeCount(expect, "NodeVMSourceTextModule", baseline.source + 10);
     await expectMaxObjectTypeCount(expect, "NodeVMSyntheticModule", baseline.synthetic + 10);
+  });
+
+  // initializeImportMeta and the module that it gets live until the body of the module starts, no longer.
+  const fixture = join(import.meta.dir, "vm-import-callback-lifetime-fixture.js");
+  const expected: Record<string, object> = {
+    "alive-importMetaDeferred": { before: 0, result: true, calls: 1, referrer: "SourceTextModule" },
+    "freed-importMeta": { alive: 0, last: 19 },
+  };
+
+  test.concurrent.each(Object.keys(expected))("%s", async scenario => {
+    expect(await bunRun([fixture, scenario])).toSpawn(JSON.stringify(expected[scenario]));
+  });
+
+  // collectContinuously is very slow under Windows + ASAN in CI (see sourcetextmodule-link-gc.test.ts).
+  test.skipIf(isWindows)("alive-importMetaDeferred while collecting continuously", async () => {
+    const result = await bunRun([fixture, "alive-importMetaDeferred"], { BUN_JSC_collectContinuously: "1" });
+    expect(result).toSpawn(JSON.stringify(expected["alive-importMetaDeferred"]));
   });
 });
