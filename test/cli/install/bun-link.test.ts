@@ -1408,17 +1408,15 @@ describe("a symlink where the lockfile has a registry package", () => {
     using dir = tempDir("bun-link-slot-", { checkout });
     const root = String(dir);
     const { bun } = commands(root);
-    const registration = join("install", "global", "node_modules", "one-dep");
-    const slot = join(root, ".bun", registration);
+    const slot = join(root, ".bun", "install", "global", "node_modules", "one-dep");
 
     await bun("checkout", "link");
     expect(await isLink(slot)).toBe(true);
 
     const { stderr } = await bun(".", "add", "-g", "one-one-dep", "no-deps@2.0.0");
     expect(stderr.split("\n").filter(line => line.startsWith("warn:"))).toEqual([
-      expect.stringMatching(/^warn: replacing link .*one-dep with one-dep@1\.0\.0$/),
+      "warn: replacing the bun link registration of one-dep with one-dep@1.0.0",
     ]);
-    expect(stderr).toContain(registration);
     expect(await stateOf(root, slot)).toEqual(replaced);
   });
 });

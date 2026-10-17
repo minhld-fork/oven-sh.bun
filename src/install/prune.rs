@@ -2570,7 +2570,7 @@ fn plan_store_entry_leftovers(store: &Dir, entry: &[u8], plan: &mut Plan) {
     }
 }
 
-fn store_link_target(dir: &Dir, name: &[u8]) -> Option<Box<[u8]>> {
+pub(crate) fn store_link_target(dir: &Dir, name: &[u8]) -> Option<Box<[u8]>> {
     let z = zname(name);
     let mut buf = bun_paths::path_buffer_pool::get();
     let len = sys::readlinkat(dir.fd(), ZStr::from_slice_with_nul(&z), buf.as_mut_slice()).ok()?;

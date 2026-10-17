@@ -2196,6 +2196,7 @@ impl<'a> PackageInstaller<'a> {
             }
 
             // `bun link` registers a package as a link at the top of the global `node_modules`.
+            // The isolated linker's links there lead into its store.
             if self.manager().options.global
                 && self.current_tree_id == 0
                 && resolution.tag.can_enqueue_install_task()
@@ -2203,11 +2204,14 @@ impl<'a> PackageInstaller<'a> {
                 && (self.node_modules)
                     .is_link(&self.root_node_modules_folder, destination_dir_subpath)
                     == Some(true)
+                && crate::prune::store_link_target(
+                    &self.root_node_modules_folder,
+                    alias.slice(string_buf!()),
+                )
+                .is_none()
             {
                 bun_core::warn!(
-                    "replacing link {}{}{} with {}@{}",
-                    bun_core::fmt::fmt_path(self.node_modules.path.as_slice(), Default::default()),
-                    SEP as char,
+                    "replacing the bun link registration of {} with {}@{}",
                     bun_core::fmt::for_terminal(bstr::BStr::new(alias.slice(string_buf!()))),
                     bun_core::fmt::for_terminal(bstr::BStr::new(pkg_name.slice(string_buf!()))),
                     resolution.fmt(string_buf!(), PathSep::Posix),
