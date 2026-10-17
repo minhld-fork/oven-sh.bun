@@ -436,13 +436,14 @@ impl NodeModulesFolder {
     }
 
     fn make_and_open_dir(&self, root: &Dir, lockfile: &Lockfile) -> crate::Result<Dir> {
-        if !lockfile.is_importer_tree_id(self.tree_id) && self.is_behind_link(lockfile) {
+        let is_importer = lockfile.is_importer_tree_id(self.tree_id);
+        if !is_importer && self.is_behind_link(lockfile) {
             return Err(crate::Error::Sys(bun_errno::SystemErrno::ELOOP));
         }
 
         #[cfg(unix)]
         {
-            if lockfile.is_importer_tree_id(self.tree_id) {
+            if is_importer {
                 return Ok(root.make_open_path(self.path.as_slice(), Default::default())?);
             }
             let mut path_buf = bun_paths::path_buffer_pool::get();
@@ -452,7 +453,6 @@ impl NodeModulesFolder {
 
         #[cfg(not(unix))]
         {
-            let _ = lockfile;
             Ok(Dir::from_fd(
                 bun_sys::open_dir_at_windows_a(
                     root.fd(),
