@@ -106,6 +106,7 @@ describe("node:vm NodeVMScriptFetcher leak", () => {
 });
 
 // importModuleDynamically and its referrer live as long as code that can still import(), no longer.
+// initializeImportMeta and its module live until the body of the module starts, no longer.
 describe("node:vm importModuleDynamically lifetime", () => {
   const fixture = join(import.meta.dir, "vm-import-callback-lifetime-fixture.js");
   const expected: Record<string, object> = {
@@ -117,6 +118,8 @@ describe("node:vm importModuleDynamically lifetime", () => {
     "alive-runInContext": { result: "hooked", referrer: "Script" },
     "alive-compileFunction": { result: "hooked", referrer: "function" },
     "alive-module": { result: "hooked", referrer: "SourceTextModule" },
+    "alive-importMetaDeferred": { before: 0, result: true, calls: 1, referrer: "SourceTextModule" },
+    "freed-importMeta": { alive: 0, last: 19 },
     "freed-perScriptClosures": { alive: 0 },
     "stringFilename": { result: "ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING" },
   };
@@ -134,6 +137,7 @@ describe("node:vm importModuleDynamically lifetime", () => {
       "alive-runInContext",
       "alive-compileFunction",
       "alive-module",
+      "alive-importMetaDeferred",
     ])("%s while collecting continuously", async scenario => {
     const result = await bunRun([fixture, scenario], { BUN_JSC_collectContinuously: "1" });
     expect(result).toSpawn(JSON.stringify(expected[scenario]));
