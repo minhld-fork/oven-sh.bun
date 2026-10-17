@@ -393,7 +393,6 @@ static JSValue sqliteValueToJS(JSGlobalObject* globalObject, TopExceptionScope& 
     default:
         return jsNull();
     }
-    (void)outer;
 }
 
 // Write a JS return value back into an sqlite3_context*. On type mismatch
