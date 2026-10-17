@@ -108,6 +108,8 @@ private:
         return JSC::Weak<JSC::JSCell>(value.asCell());
     }
 
+    // First, where the base class has padding.
+    bool m_isUsingDefaultLoader = false;
     JSC::Weak<JSC::JSCell> m_dynamicImportCallback;
     JSC::Weak<JSC::JSCell> m_initializeImportMeta;
     // m_owner is the NodeVMScript / JSFunction / module wrapper that holds this
@@ -117,7 +119,6 @@ private:
     // as a GC root). Use Weak instead: when the owner is collected its
     // SourceCode chain drops the last RefPtr to this fetcher.
     JSC::Weak<JSC::JSCell> m_owner;
-    bool m_isUsingDefaultLoader = false;
 
     NodeVMScriptFetcher(JSC::VM&, JSC::JSValue dynamicImportCallback, JSC::JSValue owner, JSC::JSValue initializeImportMeta)
     {
