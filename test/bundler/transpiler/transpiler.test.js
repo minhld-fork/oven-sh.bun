@@ -6437,6 +6437,29 @@ describe("a `// @bun @bun-cjs` file", () => {
     });
   });
 
+  it("is compared by `bun pm diff` as the module inside its wrapper", async () => {
+    using dir = tempDir("pm-diff-bun-cjs", {
+      "a/index.js": wrapper(`const path = require("path");\nmodule.exports = p => path.basename(p);\n`),
+      "b/index.js": wrapper(
+        `const path = require("path");\nconst cp = require("child_process");\nconst leftPad = require("left-pad");\n` +
+          `module.exports = p => { cp.exec("echo " + p); return eval(leftPad(path.basename(p))); };\n`,
+      ),
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "pm", "diff", "./a", "./b"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    expect(stdout).toContain("now imports child_process (index.js)\n");
+    expect(stdout).toContain("new module imports: left-pad\n");
+    expect(stdout).toContain("+1 eval() (index.js)\n");
+    expect(exitCode).toBe(0);
+  });
+
   it("scan, scanImports and replMode read the text as it is written", () => {
     const transpiler = new Bun.Transpiler({ loader: "js" });
     expect(transpiler.scan(wrapper(body))).toEqual({ exports: [], imports: [] });

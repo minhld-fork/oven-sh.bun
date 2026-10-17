@@ -969,23 +969,6 @@ describe.concurrent("bun pm diff (canonical re-print)", () => {
     expect(text).toMatch(/\nindex\.js\.map ─+ source map 31 → 36 bytes\n/);
     expect(exitCode).toBe(0);
   });
-
-  // What `bun build --target=bun --format=cjs` writes: one function expression that the module loader calls.
-  test("summary reads the module inside a `// @bun @bun-cjs` file", async () => {
-    const wrapper = (body: string) =>
-      `// @bun @bun-cjs\n(function(exports, require, module, __filename, __dirname) {${body}})\n`;
-    const { text, exitCode } = await pretty({
-      "a/index.js": wrapper(`const path = require("path");\nmodule.exports = p => path.basename(p);\n`),
-      "b/index.js": wrapper(
-        `const path = require("path");\nconst cp = require("child_process");\nconst leftPad = require("left-pad");\n` +
-          `module.exports = p => { cp.exec("echo " + p); return eval(leftPad(path.basename(p))); };\n`,
-      ),
-    });
-    expect(text).toContain("▲ now imports child_process (index.js)\n");
-    expect(text).toContain("▲ new module imports: left-pad\n");
-    expect(text).toContain("▲ +1 eval() (index.js)\n");
-    expect(exitCode).toBe(0);
-  });
 });
 
 describe.concurrent("bun pm diff (hostile and awkward inputs)", () => {
