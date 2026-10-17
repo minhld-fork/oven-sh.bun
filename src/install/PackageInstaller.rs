@@ -285,6 +285,34 @@ impl NodeModulesFolder {
         bun_sys::fstatat(&dir, file_path).ok()
     }
 
+    /// Whether the entry is itself a link. `None`: nothing is there.
+    pub(crate) fn is_link(&self, root_node_modules_dir: &Dir, file_path: &ZStr) -> Option<bool> {
+        let fits = file_path.len() + self.path.len() * 2 < MAX_PATH_BYTES;
+        // `lstatat` takes a junction for a directory.
+        #[cfg(windows)]
+        {
+            let _ = root_node_modules_dir;
+            let mut path_buf = bun_paths::path_buffer_pool::get();
+            let parts = [self.path.as_slice(), file_path.as_bytes()];
+            fits.then(|| join_z_buf::<platform::Auto>(path_buf.as_mut_slice(), &parts))
+                .and_then(crate::isolated_install::installer::is_link)
+        }
+        #[cfg(not(windows))]
+        {
+            let stat = if fits {
+                let mut path_buf = bun_paths::path_buffer_pool::get();
+                bun_sys::lstatat(
+                    root_node_modules_dir.fd(),
+                    self.path_from_root(path_buf.as_mut_slice(), file_path),
+                )
+            } else {
+                bun_sys::lstatat(&self.open_dir(root_node_modules_dir).ok()?, file_path)
+            };
+            stat.ok()
+                .map(|stat| bun_sys::posix::s_islnk(stat.st_mode as u32))
+        }
+    }
+
     /// Since the stack size of these functions are rather large, let's not let them be inlined.
     #[inline(never)]
     fn open_file_without_opening_directories(
@@ -371,7 +399,48 @@ impl NodeModulesFolder {
         }
     }
 
+    /// A tree is the `node_modules` of the package that owns it. When a package from the cache
+    /// does not install, a link can stay in the place of its folder, and the path of its tree
+    /// then leads into the directory behind the link.
+    fn is_behind_link(&self, lockfile: &Lockfile) -> bool {
+        let trees = lockfile.buffers.trees.as_slice();
+        let dependencies = lockfile.buffers.dependencies.as_slice();
+        let string_buf = lockfile.buffers.string_bytes.as_slice();
+        let resolutions = lockfile.packages.items_resolution();
+        let mut path_buf = bun_paths::path_buffer_pool::get();
+        let mut path = self.path.as_slice();
+        let mut tree = trees[self.tree_id as usize];
+        while tree.parent != lockfile::tree::INVALID_ID {
+            let owner = dirname::<platform::Auto>(path);
+            let package_id = lockfile.buffers.resolutions.as_slice()[tree.dependency_id as usize];
+            if (resolutions.get(package_id as usize))
+                .is_some_and(|resolution| resolution.tag.can_enqueue_install_task())
+                && owner.len() < MAX_PATH_BYTES
+                && crate::isolated_install::installer::is_link(bun_paths::resolve_path::z(
+                    owner,
+                    &mut path_buf,
+                )) == Some(true)
+            {
+                return true;
+            }
+            // `path` is `<parent tree>/<folder name>/node_modules`.
+            let folder_name = tree.folder_name(dependencies, string_buf);
+            let Some(parent_len) =
+                (path.len()).checked_sub(folder_name.len() + "//node_modules".len())
+            else {
+                return false;
+            };
+            path = &path[..parent_len];
+            tree = trees[tree.parent as usize];
+        }
+        false
+    }
+
     fn make_and_open_dir(&self, root: &Dir, lockfile: &Lockfile) -> crate::Result<Dir> {
+        if !lockfile.is_importer_tree_id(self.tree_id) && self.is_behind_link(lockfile) {
+            return Err(crate::Error::Sys(bun_errno::SystemErrno::ELOOP));
+        }
+
         #[cfg(unix)]
         {
             if lockfile.is_importer_tree_id(self.tree_id) {
@@ -2125,6 +2194,25 @@ impl<'a> PackageInstaller<'a> {
                         path: self.node_modules.path.clone(),
                     });
                 return;
+            }
+
+            // `bun link` registers a package as a link at the top of the global `node_modules`.
+            if self.manager().options.global
+                && self.current_tree_id == 0
+                && resolution.tag.can_enqueue_install_task()
+                && log_level != Options::LogLevel::Silent
+                && (self.node_modules)
+                    .is_link(&self.root_node_modules_folder, destination_dir_subpath)
+                    == Some(true)
+            {
+                bun_core::warn!(
+                    "replacing link {}{}{} with {}@{}",
+                    bun_core::fmt::fmt_path(self.node_modules.path.as_slice(), Default::default()),
+                    SEP as char,
+                    bun_core::fmt::for_terminal(bstr::BStr::new(alias.slice(string_buf!()))),
+                    bun_core::fmt::for_terminal(bstr::BStr::new(pkg_name.slice(string_buf!()))),
+                    resolution.fmt(string_buf!(), PathSep::Posix),
+                );
             }
 
             // creating this directory now, right before installing package

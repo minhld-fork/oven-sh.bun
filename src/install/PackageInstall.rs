@@ -1221,6 +1221,16 @@ impl<'a> PackageInstall<'a> {
         skips_verify: bool,
         root_node_modules_dir: &Dir,
     ) -> bool {
+        // A package from the cache is a folder of its own. A link in its place is not that
+        // package: the directory behind the link has its own files and its own `node_modules`.
+        if resolution.tag.can_enqueue_install_task()
+            && (self.node_modules)
+                .is_link(root_node_modules_dir, self.destination_dir_subpath)
+                != Some(false)
+        {
+            return false;
+        }
+
         let verified = match resolution.tag {
             resolution::Tag::Git | resolution::Tag::Github => {
                 let lockfile = self.lockfile;
