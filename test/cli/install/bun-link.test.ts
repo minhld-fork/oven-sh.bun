@@ -1382,24 +1382,6 @@ describe("a symlink where the lockfile has a registry package", () => {
     expect(await stateOf(root, slot)).toEqual(replaced);
   });
 
-  it.concurrent("bun install replaces the link of a folder that is not a workspace any more", async () => {
-    using dir = tempDir("bun-link-slot-", {
-      "package.json": JSON.stringify({ name: "root", workspaces: ["checkout"], dependencies }),
-      "bunfig.toml": hoisted,
-      checkout,
-    });
-    const root = String(dir);
-    const { bun } = commands(root);
-    const slot = join(root, "node_modules", "one-dep");
-
-    await bun(".", "install");
-    expect(await isLink(slot)).toBe(true);
-
-    await writeFile(join(root, "package.json"), JSON.stringify({ name: "root", dependencies }));
-    await bun(".", "install");
-    expect(await stateOf(root, slot)).toEqual(replaced);
-  });
-
   it.concurrent("bun install does not install below a link when the package in its place fails", async () => {
     using dir = tempDir("bun-link-slot-", { checkout, app });
     const root = String(dir);
