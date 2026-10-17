@@ -2562,6 +2562,8 @@ impl<'a> Parser<'a> {
         Some(Self::parse_bun_cjs_wrapper_body(p))
     }
 
+    // Out of line: a file that starts with `(` and has no pragma pays for the check above only.
+    #[inline(never)]
     fn parse_bun_cjs_wrapper_body<const TS: bool>(
         p: &mut P<'a, TS, false>,
     ) -> Result<BumpVec<'a, Stmt>, Error> {
