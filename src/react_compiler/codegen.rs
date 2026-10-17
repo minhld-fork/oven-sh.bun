@@ -1382,11 +1382,9 @@ fn codegen_for_init(cx: &mut Context, init: &ReactiveValue) -> Result<Option<Stm
                 return Err(for_init_decl_err(<&str>::from(instr.data.tag())));
             }
         }
+        // `for (;;)`: nothing is left of the placeholder that lowering puts here. Upstream refuses it.
         if declarators.is_empty() {
-            return Err(invariant_err(
-                "Expected a variable declaration in for-init",
-                None,
-            ));
+            return Ok(None);
         }
         Ok(Some(Stmt::alloc(
             S::Local {
