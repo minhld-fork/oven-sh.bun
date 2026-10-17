@@ -1121,7 +1121,13 @@ fn download_if_not_cached(manager: &mut PackageManager, pkg: &Package) {
     if is_cached(manager) {
         return;
     }
-    if download_pinned_packages(manager, Some(pkg.meta.id), false).is_err() || !is_cached(manager) {
+    // Nothing here gives a row its integrity, so the download of a row without one is stored as
+    // what it is: `pins_tarballs`.
+    let do_ = manager.options.do_;
+    manager.options.do_.remove(Do::SAVE_LOCKFILE);
+    let downloaded = download_pinned_packages(manager, Some(pkg.meta.id), false);
+    manager.options.do_ = do_;
+    if downloaded.is_err() || !is_cached(manager) {
         let _ = manager
             .log_mut()
             .print(std::ptr::from_mut(Output::error_writer()));

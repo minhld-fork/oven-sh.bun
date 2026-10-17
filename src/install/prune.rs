@@ -1148,8 +1148,16 @@ impl<'a> HoistedTree<'a> {
                     && without_build(&version) == without_build(expected.as_bytes())
             }
             ResolutionTag::Git | ResolutionTag::Github => {
-                sys::File::read_from(package.fd(), b".bun-tag")
-                    .is_ok_and(|tag| tag.as_slice() == res.repository().resolved.slice(buf))
+                // The commit alone, as the name alone of a tarball below: an install replaces a
+                // copy of other bytes.
+                sys::File::read_from(package.fd(), b".bun-tag").is_ok_and(|tag| {
+                    let commit = if res.tag == ResolutionTag::Github {
+                        crate::package_install::github_tag_commit(&tag)
+                    } else {
+                        tag.as_slice()
+                    };
+                    commit == res.repository().resolved.slice(buf)
+                })
             }
             ResolutionTag::Folder | ResolutionTag::LocalTarball | ResolutionTag::RemoteTarball => {
                 installed_package_json(&package).is_some_and(|(name, _)| name == expected_name)

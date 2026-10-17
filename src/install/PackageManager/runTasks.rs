@@ -1375,6 +1375,7 @@ fn run_tasks_erased(
                     // shared `&task` here coexists with the field-disjoint
                     // `&task.request` borrow held via `resolution` above.
                     task.data_extract(),
+                    manager.waiter_repins_github(task.id),
                     log_level,
                 ) {
                     resolve_waiters_and_notify(
@@ -1398,7 +1399,7 @@ fn run_tasks_erased(
                     }
                 }
 
-                manager.set_preinstall_state(package_id, crate::PreinstallState::Done);
+                manager.set_extracted(package_id, resolution, task.data_extract());
 
                 name_progress(manager, alias, EXTRACT);
             }
@@ -1668,6 +1669,7 @@ fn run_tasks_erased(
                     // `&task` here coexists with the field-disjoint
                     // `&task.request` borrow held via `git_checkout` above.
                     task.data_git_checkout(),
+                    false,
                     log_level,
                 ) {
                     resolve_waiters_and_notify(
