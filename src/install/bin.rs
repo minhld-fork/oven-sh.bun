@@ -448,10 +448,10 @@ impl Bin {
                 );
             }
             Tag::Map => {
-                for entry in self.map().get(extern_strings).chunks_exact(2) {
+                for [name, target] in self.map().get(extern_strings).as_chunks::<2>().0 {
                     each_linked(
-                        normalized_bin_name(entry[0].slice(string_buf)),
-                        entry[1].slice(string_buf),
+                        normalized_bin_name(name.slice(string_buf)),
+                        target.slice(string_buf),
                     );
                 }
             }
@@ -1005,7 +1005,8 @@ impl<'a> Linker<'a> {
     #[cfg(windows)]
     pub(crate) fn shim_target(dir: Fd, bunx_path: &[u8]) -> Option<Vec<u8>> {
         let shim = sys::File::read_from(dir, bunx_path).ok()?;
-        let target_len = shim.chunks_exact(2).position(|unit| unit == [b'"', 0])?;
+        let (units, _) = shim.as_chunks::<2>();
+        let target_len = units.iter().position(|unit| *unit == [b'"', 0])?;
         Some(strings::to_utf8_alloc_from_le_bytes(
             &shim[..target_len * 2],
         ))
